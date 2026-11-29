@@ -1,6 +1,6 @@
 name: offlink
 description: Offline-first peer-to-peer messaging over Bluetooth Low Energy.
-version: 0.1.0-alpha.1+1
+version: 0.1.0-alpha.7+7
 publish_to: "none"
 
 environment:

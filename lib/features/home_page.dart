@@ -24,9 +24,11 @@ import '../domain/messaging/direct_message_service.dart';
 import '../domain/messaging/message_repository.dart';
 import '../domain/messaging/message_service.dart';
 import '../domain/location/location_service.dart';
+import '../domain/protocol/connection_payload.dart';
 import '../domain/protocol/offlink_message_type.dart';
 import '../domain/protocol/offlink_packet.dart';
 import '../domain/security/peer_security_repository.dart';
+import '../domain/security/safety_fingerprint_generator.dart';
 import '../domain/security/trust_status.dart';
 import 'chat/chat_page.dart';
 import 'chat/group_chat_page.dart';
@@ -80,6 +82,7 @@ class _HomePageState extends State<HomePage> {
   StreamSubscription<List<BlockedPeer>>? _blockedPeersSubscription;
   StreamSubscription<({String peerId, String username})>?
   _peerIdentitySubscription;
+  StreamSubscription<ConnectionRequestPayload>? _connectionRequestSubscription;
 
   final List<BlePeer> _nearbyPeers = [];
   final Set<String> _connectingPeerIds = {};
@@ -127,6 +130,9 @@ class _HomePageState extends State<HomePage> {
           }
         });
       });
+
+      _connectionRequestSubscription = directService.incomingConnectionRequests
+          .listen(_handleIncomingConnectionRequest);
     }
 
     _discovery = widget.discovery ?? PhoneBleDiscovery();
@@ -289,6 +295,116 @@ class _HomePageState extends State<HomePage> {
     } catch (_) {}
   }
 
+  void _handleIncomingConnectionRequest(ConnectionRequestPayload request) {
+    if (!mounted || _isDisposed) return;
+    final directService = widget.messageService;
+    if (directService is! DirectMessageService) return;
+
+    if (_blockedPeerIds.contains(request.senderNodeId)) {
+      directService.respondToConnectionRequest(
+        request: request,
+        peerId: request.senderNodeId,
+        accept: false,
+        reason: 'Blocked',
+      );
+      return;
+    }
+
+    final fromPeerId =
+        directService.peerAddressBook?.getPeerId(request.senderNodeId) ??
+        request.senderNodeId;
+
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogCtx) {
+        return AlertDialog(
+          icon: const Icon(
+            Icons.bluetooth_searching,
+            size: 36,
+            color: Colors.blue,
+          ),
+          title: const Text('Connection Request'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '${request.senderUsername} wants to connect with you.',
+                style: const TextStyle(fontWeight: FontWeight.bold),
+              ),
+              const SizedBox(height: 12),
+              Text(
+                'Safety fingerprint:\n${SafetyFingerprintGenerator.formatShortKey(request.senderIdentityPublicKey)}',
+                style: Theme.of(dialogCtx).textTheme.bodySmall,
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () {
+                Navigator.of(dialogCtx).pop();
+                directService.respondToConnectionRequest(
+                  request: request,
+                  peerId: fromPeerId,
+                  accept: false,
+                  reason: 'User declined connection request',
+                );
+              },
+              child: const Text('Decline'),
+            ),
+            FilledButton(
+              onPressed: () async {
+                Navigator.of(dialogCtx).pop();
+                await directService.respondToConnectionRequest(
+                  request: request,
+                  peerId: fromPeerId,
+                  accept: true,
+                );
+
+                if (!mounted || _isDisposed) return;
+                widget.connectionRecovery?.onPeerConnected(fromPeerId);
+                widget.meshRouter?.addDirectNeighbor(fromPeerId);
+
+                setState(() {
+                  _connectedPeerIds.add(fromPeerId);
+                  final idx = _nearbyPeers.indexWhere(
+                    (p) =>
+                        p.peerId == fromPeerId ||
+                        p.nodeId == request.senderNodeId,
+                  );
+                  if (idx != -1) {
+                    _nearbyPeers[idx] = _nearbyPeers[idx].copyWith(
+                      displayName: request.senderUsername,
+                      username: request.senderUsername,
+                      nodeId: request.senderNodeId,
+                    );
+                  } else {
+                    _nearbyPeers.add(
+                      BlePeer(
+                        peerId: fromPeerId,
+                        displayName: request.senderUsername,
+                        username: request.senderUsername,
+                        nodeId: request.senderNodeId,
+                      ),
+                    );
+                  }
+                });
+
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text('Connected to ${request.senderUsername}!'),
+                  ),
+                );
+              },
+              child: const Text('Accept'),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
   Future<void> _connectToPeer(BlePeer peer) async {
     if (_isDisposed ||
         _connectingPeerIds.contains(peer.peerId) ||
@@ -312,28 +428,60 @@ class _HomePageState extends State<HomePage> {
 
       await widget.packetTransport.initializePeer(peer.peerId);
       widget.meshRouter?.addDirectNeighbor(peer.peerId);
-      widget.lifecycleCoordinator?.pendingMessageRecovery
-          .onPeerOrRouteAvailable(peer.peerId);
-
-      if (!mounted || _isDisposed) {
-        return;
-      }
-
-      setState(() {
-        _connectingPeerIds.remove(peer.peerId);
-        _connectedPeerIds.add(peer.peerId);
-      });
 
       if (widget.messageService is DirectMessageService) {
         final directService = widget.messageService as DirectMessageService;
-        if (!directService.hasSecureSession(peer.peerId)) {
-          unawaited(
-            directService.initiateSecureSession(
-              peerId: peer.peerId,
-              recipientNodeId: peer.peerId,
-            ),
-          );
+        final response = await directService.sendConnectionRequest(
+          peerId: peer.peerId,
+        );
+
+        if (!response.accepted) {
+          await widget.bleConnection.disconnect(peer.peerId);
+          await widget.packetTransport.removePeer(peer.peerId);
+          if (!mounted || _isDisposed) return;
+          setState(() {
+            _connectingPeerIds.remove(peer.peerId);
+            _connectedPeerIds.remove(peer.peerId);
+            _errorMessage =
+                '${peer.displayName} declined the connection request${response.reason != null ? ": ${response.reason}" : "."}';
+          });
+          return;
         }
+
+        if (!mounted || _isDisposed) {
+          return;
+        }
+
+        widget.lifecycleCoordinator?.pendingMessageRecovery
+            .onPeerOrRouteAvailable(peer.peerId);
+
+        setState(() {
+          _connectingPeerIds.remove(peer.peerId);
+          _connectedPeerIds.add(peer.peerId);
+          final idx = _nearbyPeers.indexWhere((p) => p.peerId == peer.peerId);
+          if (idx != -1) {
+            _nearbyPeers[idx] = _nearbyPeers[idx].copyWith(
+              displayName: response.responderUsername,
+              username: response.responderUsername,
+              nodeId: response.responderNodeId,
+            );
+          }
+        });
+
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Connected to ${response.responderUsername}!'),
+          ),
+        );
+      } else {
+        if (!mounted || _isDisposed) {
+          return;
+        }
+
+        setState(() {
+          _connectingPeerIds.remove(peer.peerId);
+          _connectedPeerIds.add(peer.peerId);
+        });
       }
 
       debugPrint('[Offlink BLE] Connected to peer: ${peer.peerId}');
@@ -345,6 +493,7 @@ class _HomePageState extends State<HomePage> {
 
       try {
         await widget.bleConnection.disconnect(peer.peerId);
+        await widget.packetTransport.removePeer(peer.peerId);
       } catch (_) {
         // Ignore cleanup failure.
       }
@@ -353,6 +502,9 @@ class _HomePageState extends State<HomePage> {
       if (error is OfflinkBleServiceNotFoundException) {
         userFriendlyError =
             'Unable to connect to ${peer.displayName}: Offlink BLE service was not found on the remote device. Ensure Offlink is open and running on the other device.';
+      } else if (error is TimeoutException) {
+        userFriendlyError =
+            'Connection request to ${peer.displayName} timed out. No response received from the other device.';
       } else {
         userFriendlyError = 'Unable to connect to ${peer.displayName}: $error';
       }
@@ -407,15 +559,26 @@ class _HomePageState extends State<HomePage> {
       return;
     }
 
+    var effectivePeer = peer;
+    if (peer.nodeId == null && messageService is DirectMessageService) {
+      final nodeId = messageService.peerAddressBook?.getNodeId(peer.peerId);
+      if (nodeId != null) {
+        effectivePeer = peer.copyWith(nodeId: nodeId);
+      }
+    }
+
     Navigator.of(context).push(
       MaterialPageRoute(
         builder: (context) => ChatPage(
-          peer: peer,
+          peer: effectivePeer,
           messageService: messageService,
           messageRepository: widget.messageRepository,
           locationService: widget.locationService,
           securityRepository: widget.securityRepository,
-          isConnected: _connectedPeerIds.contains(peer.peerId),
+          isConnected:
+              _connectedPeerIds.contains(peer.peerId) ||
+              (effectivePeer.nodeId != null &&
+                  _connectedPeerIds.contains(effectivePeer.nodeId)),
         ),
       ),
     );
@@ -516,9 +679,17 @@ class _HomePageState extends State<HomePage> {
     if (created == true && nameCtrl.text.trim().isNotEmpty) {
       final initialMembers = selectedPeerIds.map((peerId) {
         final peer = _nearbyPeers.firstWhere((p) => p.peerId == peerId);
+        final effectiveNodeId =
+            peer.nodeId ??
+            (widget.messageService is DirectMessageService
+                ? (widget.messageService as DirectMessageService)
+                      .peerAddressBook
+                      ?.getNodeId(peer.peerId)
+                : null) ??
+            peer.peerId;
         return GroupMember(
           groupId: '',
-          memberNodeId: peer.peerId,
+          memberNodeId: effectiveNodeId,
           memberDisplayName: peer.displayName,
           role: GroupMemberRole.member,
           joinedAt: DateTime.now().toUtc(),
@@ -646,6 +817,7 @@ class _HomePageState extends State<HomePage> {
     _incomingPacketSubscription?.cancel();
     _blockedPeersSubscription?.cancel();
     _peerIdentitySubscription?.cancel();
+    _connectionRequestSubscription?.cancel();
 
     if (widget.discovery == null) {
       final discovery = _discovery;

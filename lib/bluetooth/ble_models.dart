@@ -7,6 +7,7 @@ class BlePeer {
     this.deviceModel,
     this.username,
     this.signalStrength,
+    this.nodeId,
   });
 
   /// Remote BLE device identifier (e.g. MAC address on Android or UUID on iOS).
@@ -24,12 +25,16 @@ class BlePeer {
   /// Received Signal Strength Indication (RSSI) in dBm.
   final int? signalStrength;
 
+  /// Cryptographic Node ID (e.g. node-xxx) if resolved.
+  final String? nodeId;
+
   BlePeer copyWith({
     String? peerId,
     String? displayName,
     String? deviceModel,
     String? username,
     int? signalStrength,
+    String? nodeId,
   }) {
     return BlePeer(
       peerId: peerId ?? this.peerId,
@@ -37,6 +42,7 @@ class BlePeer {
       deviceModel: deviceModel ?? this.deviceModel,
       username: username ?? this.username,
       signalStrength: signalStrength ?? this.signalStrength,
+      nodeId: nodeId ?? this.nodeId,
     );
   }
 
@@ -49,15 +55,22 @@ class BlePeer {
           displayName == other.displayName &&
           deviceModel == other.deviceModel &&
           username == other.username &&
-          signalStrength == other.signalStrength;
+          signalStrength == other.signalStrength &&
+          nodeId == other.nodeId;
 
   @override
-  int get hashCode =>
-      Object.hash(peerId, displayName, deviceModel, username, signalStrength);
+  int get hashCode => Object.hash(
+    peerId,
+    displayName,
+    deviceModel,
+    username,
+    signalStrength,
+    nodeId,
+  );
 
   @override
   String toString() =>
-      'BlePeer(peerId: $peerId, displayName: $displayName, deviceModel: $deviceModel, username: $username, signalStrength: $signalStrength)';
+      'BlePeer(peerId: $peerId, displayName: $displayName, deviceModel: $deviceModel, username: $username, signalStrength: $signalStrength, nodeId: $nodeId)';
 }
 
 class BlePacket {

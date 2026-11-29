@@ -6,6 +6,8 @@ import '../../crypto/session/encrypted_payload.dart';
 import '../../crypto/session/handshake_payload.dart';
 import '../../crypto/session/secure_session_service.dart';
 import '../identity/identity_manager.dart';
+import '../identity/peer_address_book.dart';
+import '../protocol/connection_payload.dart';
 import '../protocol/offlink_message_type.dart';
 import '../protocol/offlink_packet.dart';
 import '../protocol/packet_transport.dart';
@@ -26,12 +28,14 @@ class DirectMessageService implements MessageService {
     ConversationRepository? conversationRepository,
     SecureSessionService? secureSessionService,
     PeerSecurityRepository? peerSecurityRepository,
+    PeerAddressBook? peerAddressBook,
   }) : _packetTransport = packetTransport,
        _identityManager = identityManager,
        _messageRepository = messageRepository,
        _conversationRepository = conversationRepository,
        _secureSessionService = secureSessionService,
-       _peerSecurityRepository = peerSecurityRepository {
+       _peerSecurityRepository = peerSecurityRepository,
+       _peerAddressBook = peerAddressBook {
     _subscription = _packetTransport.incomingPackets.listen(
       _handleIncomingPacket,
     );
@@ -43,10 +47,12 @@ class DirectMessageService implements MessageService {
   final ConversationRepository? _conversationRepository;
   final SecureSessionService? _secureSessionService;
   final PeerSecurityRepository? _peerSecurityRepository;
+  final PeerAddressBook? _peerAddressBook;
 
   PeerSecurityRepository? get peerSecurityRepository => _peerSecurityRepository;
   IdentityManager get identityManager => _identityManager;
   SecureSessionService? get secureSessionService => _secureSessionService;
+  PeerAddressBook? get peerAddressBook => _peerAddressBook;
 
   final StreamController<ChatMessage> _incomingMessagesController =
       StreamController<ChatMessage>.broadcast();
@@ -54,6 +60,17 @@ class DirectMessageService implements MessageService {
   final StreamController<({String peerId, String username})>
   _peerIdentityUpdatesController =
       StreamController<({String peerId, String username})>.broadcast();
+
+  final StreamController<ConnectionRequestPayload>
+  _incomingConnectionRequestsController =
+      StreamController<ConnectionRequestPayload>.broadcast();
+
+  final StreamController<ConnectionResponsePayload>
+  _incomingConnectionResponsesController =
+      StreamController<ConnectionResponsePayload>.broadcast();
+
+  final Map<String, Completer<ConnectionResponsePayload>>
+  _pendingConnectionRequests = {};
 
   StreamSubscription<OfflinkPacket>? _subscription;
 
@@ -64,8 +81,175 @@ class DirectMessageService implements MessageService {
   Stream<({String peerId, String username})> get peerIdentityUpdates =>
       _peerIdentityUpdatesController.stream;
 
+  Stream<ConnectionRequestPayload> get incomingConnectionRequests =>
+      _incomingConnectionRequestsController.stream;
+
+  Stream<ConnectionResponsePayload> get incomingConnectionResponses =>
+      _incomingConnectionResponsesController.stream;
+
   bool hasSecureSession(String peerNodeId) {
     return _secureSessionService?.hasSession(peerNodeId) ?? false;
+  }
+
+  Future<ConnectionResponsePayload> sendConnectionRequest({
+    required String peerId,
+    Duration timeout = const Duration(seconds: 30),
+  }) async {
+    final localIdentity = _identityManager.currentIdentity;
+    if (localIdentity == null) {
+      throw StateError(
+        'Cannot send connection request: No local identity found.',
+      );
+    }
+
+    final keyPair = await _identityManager.keyService.loadPrivateKey();
+    if (keyPair == null) {
+      throw StateError(
+        'Cannot send connection request: Local private key missing.',
+      );
+    }
+
+    final publicKey = await keyPair.extractPublicKey();
+    final publicKeyHex = publicKey.bytes
+        .map((b) => b.toRadixString(16).padLeft(2, '0'))
+        .join();
+
+    final requestId = 'conn-req-${DateTime.now().microsecondsSinceEpoch}';
+    final now = DateTime.now().toUtc();
+
+    final requestPayload = ConnectionRequestPayload(
+      requestId: requestId,
+      senderNodeId: localIdentity.nodeId,
+      senderUsername: localIdentity.username,
+      senderIdentityPublicKey: publicKeyHex,
+      timestamp: now,
+    );
+
+    final packet = OfflinkPacket(
+      messageId: requestId,
+      senderNodeId: localIdentity.nodeId,
+      recipientNodeId: peerId,
+      messageType: OfflinkMessageType.connectionRequest,
+      timestamp: now,
+      ttl: 1,
+      payload: requestPayload.encode(),
+    );
+
+    final completer = Completer<ConnectionResponsePayload>();
+    _pendingConnectionRequests[requestId] = completer;
+
+    try {
+      await _packetTransport.sendPacket(peerId: peerId, packet: packet);
+      final response = await completer.future.timeout(
+        timeout,
+        onTimeout: () {
+          _pendingConnectionRequests.remove(requestId);
+          throw TimeoutException(
+            'Connection request timed out waiting for peer response.',
+          );
+        },
+      );
+
+      if (response.accepted) {
+        _peerAddressBook?.registerPeer(
+          peerId: peerId,
+          nodeId: response.responderNodeId,
+          username: response.responderUsername,
+          publicKey: response.responderIdentityPublicKey,
+        );
+
+        await _recordPeerTrust(
+          response.responderNodeId,
+          response.responderIdentityPublicKey,
+        );
+
+        await _updatePeerDisplayName(
+          response.responderNodeId,
+          response.responderUsername,
+        );
+
+        final sessionService = _secureSessionService;
+        if (sessionService != null &&
+            !sessionService.hasSession(response.responderNodeId)) {
+          await initiateSecureSession(
+            peerId: peerId,
+            recipientNodeId: response.responderNodeId,
+          );
+        }
+      }
+
+      return response;
+    } finally {
+      _pendingConnectionRequests.remove(requestId);
+    }
+  }
+
+  Future<void> respondToConnectionRequest({
+    required ConnectionRequestPayload request,
+    required String peerId,
+    required bool accept,
+    String? reason,
+  }) async {
+    final localIdentity = _identityManager.currentIdentity;
+    if (localIdentity == null) {
+      throw StateError(
+        'Cannot respond to connection request: No local identity found.',
+      );
+    }
+
+    final keyPair = await _identityManager.keyService.loadPrivateKey();
+    if (keyPair == null) {
+      throw StateError(
+        'Cannot respond to connection request: Local private key missing.',
+      );
+    }
+
+    final publicKey = await keyPair.extractPublicKey();
+    final publicKeyHex = publicKey.bytes
+        .map((b) => b.toRadixString(16).padLeft(2, '0'))
+        .join();
+
+    final now = DateTime.now().toUtc();
+    final responsePayload = ConnectionResponsePayload(
+      requestId: request.requestId,
+      responderNodeId: localIdentity.nodeId,
+      responderUsername: localIdentity.username,
+      responderIdentityPublicKey: publicKeyHex,
+      accepted: accept,
+      reason: reason,
+      timestamp: now,
+    );
+
+    final packet = OfflinkPacket(
+      messageId: 'conn-resp-${DateTime.now().microsecondsSinceEpoch}',
+      senderNodeId: localIdentity.nodeId,
+      recipientNodeId: request.senderNodeId,
+      messageType: OfflinkMessageType.connectionResponse,
+      timestamp: now,
+      ttl: 1,
+      payload: responsePayload.encode(),
+    );
+
+    if (accept) {
+      _peerAddressBook?.registerPeer(
+        peerId: peerId,
+        nodeId: request.senderNodeId,
+        username: request.senderUsername,
+        publicKey: request.senderIdentityPublicKey,
+      );
+
+      await _recordPeerTrust(
+        request.senderNodeId,
+        request.senderIdentityPublicKey,
+      );
+
+      await _updatePeerDisplayName(
+        request.senderNodeId,
+        request.senderUsername,
+      );
+    }
+
+    await _packetTransport.sendPacket(peerId: peerId, packet: packet);
   }
 
   Future<void> initiateSecureSession({
@@ -109,6 +293,32 @@ class DirectMessageService implements MessageService {
     if (packet.messageType == OfflinkMessageType.groupMessage ||
         packet.messageType == OfflinkMessageType.groupMembership ||
         packet.messageType == OfflinkMessageType.location) {
+      return;
+    }
+
+    if (packet.messageType == OfflinkMessageType.connectionRequest) {
+      try {
+        final req = ConnectionRequestPayload.decode(packet.payload);
+        _peerAddressBook?.registerPeer(
+          peerId: packet.senderNodeId,
+          nodeId: req.senderNodeId,
+          username: req.senderUsername,
+          publicKey: req.senderIdentityPublicKey,
+        );
+        _incomingConnectionRequestsController.add(req);
+      } catch (_) {}
+      return;
+    }
+
+    if (packet.messageType == OfflinkMessageType.connectionResponse) {
+      try {
+        final resp = ConnectionResponsePayload.decode(packet.payload);
+        final completer = _pendingConnectionRequests[resp.requestId];
+        if (completer != null && !completer.isCompleted) {
+          completer.complete(resp);
+        }
+        _incomingConnectionResponsesController.add(resp);
+      } catch (_) {}
       return;
     }
 
@@ -215,6 +425,10 @@ class DirectMessageService implements MessageService {
           ackMessageId,
           ChatMessageStatus.delivered,
         );
+        final updated = await _messageRepository.getMessageById(ackMessageId);
+        if (updated != null) {
+          _incomingMessagesController.add(updated);
+        }
       }
       return;
     }
@@ -545,5 +759,15 @@ class DirectMessageService implements MessageService {
     _subscription = null;
     _incomingMessagesController.close();
     _peerIdentityUpdatesController.close();
+    _incomingConnectionRequestsController.close();
+    _incomingConnectionResponsesController.close();
+    for (final completer in _pendingConnectionRequests.values) {
+      if (!completer.isCompleted) {
+        completer.completeError(
+          StateError('DirectMessageService was disposed.'),
+        );
+      }
+    }
+    _pendingConnectionRequests.clear();
   }
 }

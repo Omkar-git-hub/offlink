@@ -25,6 +25,7 @@ import 'domain/group/group_message_service.dart';
 import 'domain/group/group_repository.dart';
 import 'domain/identity/identity_initialization_service.dart';
 import 'domain/identity/identity_manager.dart';
+import 'domain/identity/peer_address_book.dart';
 import 'domain/lifecycle/app_lifecycle_coordinator.dart';
 import 'domain/lifecycle/app_lifecycle_manager.dart';
 import 'domain/lifecycle/connection_recovery_coordinator.dart';
@@ -83,6 +84,7 @@ Future<void> main() async {
   final groupRepository = DriftGroupRepository(database);
   final securityRepository = DriftPeerSecurityRepository(database);
   final floodRateLimiter = FloodRateLimiter();
+  final peerAddressBook = PeerAddressBook(localNodeId: identity?.nodeId);
 
   final meshPacketRouter = MeshPacketRouter(
     transport: packetTransport,
@@ -90,6 +92,7 @@ Future<void> main() async {
         identityManager.currentIdentity?.nodeId ?? 'local-node',
     isPeerBlocked: securityRepository.isPeerBlocked,
     floodRateLimiter: floodRateLimiter,
+    peerAddressBook: peerAddressBook,
   );
 
   final storeAndForwardManager = StoreAndForwardManager(
@@ -106,6 +109,7 @@ Future<void> main() async {
     identityKeyService: identityKeyService,
     getLocalNodeId: () =>
         identityManager.currentIdentity?.nodeId ?? 'local-node',
+    peerAddressBook: peerAddressBook,
   );
 
   final messageService = DirectMessageService(
@@ -115,6 +119,7 @@ Future<void> main() async {
     conversationRepository: conversationRepository,
     secureSessionService: secureSessionService,
     peerSecurityRepository: securityRepository,
+    peerAddressBook: peerAddressBook,
   );
 
   final groupMessageService = GroupMessageService(
@@ -125,6 +130,7 @@ Future<void> main() async {
     conversationRepository: conversationRepository,
     secureSessionService: secureSessionService,
     peerSecurityRepository: securityRepository,
+    peerAddressBook: peerAddressBook,
   );
 
   final locationProvider = const GeolocatorLocationProvider();

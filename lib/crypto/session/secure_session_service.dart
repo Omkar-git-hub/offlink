@@ -4,6 +4,7 @@ import 'dart:convert';
 
 import 'package:cryptography/cryptography.dart';
 
+import '../../domain/identity/peer_address_book.dart';
 import '../identity/identity_key_service.dart';
 import 'encrypted_payload.dart';
 import 'handshake_payload.dart';
@@ -47,6 +48,7 @@ class SecureSessionService {
     X25519? x25519,
     Hkdf? hkdf,
     AesGcm? aesGcm,
+    this.peerAddressBook,
   }) : _identityKeyService = identityKeyService,
        _getLocalNodeId = getLocalNodeId,
        _ed25519 = ed25519 ?? Ed25519(),
@@ -60,6 +62,7 @@ class SecureSessionService {
   final X25519 _x25519;
   final Hkdf _hkdf;
   final AesGcm _aesGcm;
+  PeerAddressBook? peerAddressBook;
 
   static final List<int> _sessionSalt = utf8.encode('offlink-session-salt-v1');
   static final List<int> _sessionInfo = utf8.encode('offlink-aes-256-gcm-key');
@@ -67,9 +70,23 @@ class SecureSessionService {
   final Map<String, SecureSession> _sessions = {};
   final Map<String, _PendingHandshake> _pendingHandshakes = {};
 
-  bool hasSession(String peerNodeId) => _sessions.containsKey(peerNodeId);
+  bool hasSession(String peerNodeId) {
+    if (_sessions.containsKey(peerNodeId)) return true;
+    final alias =
+        peerAddressBook?.getPeerId(peerNodeId) ??
+        peerAddressBook?.getNodeId(peerNodeId);
+    if (alias != null && _sessions.containsKey(alias)) return true;
+    return false;
+  }
 
-  SecureSession? getSession(String peerNodeId) => _sessions[peerNodeId];
+  SecureSession? getSession(String peerNodeId) {
+    if (_sessions.containsKey(peerNodeId)) return _sessions[peerNodeId];
+    final alias =
+        peerAddressBook?.getPeerId(peerNodeId) ??
+        peerAddressBook?.getNodeId(peerNodeId);
+    if (alias != null) return _sessions[alias];
+    return null;
+  }
 
   void terminateSession(String peerNodeId) {
     _sessions.remove(peerNodeId);
@@ -237,7 +254,19 @@ class SecureSessionService {
   Future<SecureSession> handleHandshakeResponse(
     HandshakeResponsePayload responsePayload,
   ) async {
-    final pending = _pendingHandshakes[responsePayload.senderNodeId];
+    var pending = _pendingHandshakes[responsePayload.senderNodeId];
+    String? matchedPendingKey = responsePayload.senderNodeId;
+    if (pending == null && peerAddressBook != null) {
+      final alias = peerAddressBook!.getPeerId(responsePayload.senderNodeId);
+      if (alias != null && _pendingHandshakes.containsKey(alias)) {
+        pending = _pendingHandshakes[alias];
+        matchedPendingKey = alias;
+      }
+    }
+    if (pending == null && _pendingHandshakes.length == 1) {
+      matchedPendingKey = _pendingHandshakes.keys.first;
+      pending = _pendingHandshakes.values.first;
+    }
     if (pending == null) {
       throw HandshakeValidationException(
         'No pending handshake found for peer ${responsePayload.senderNodeId}.',
@@ -313,6 +342,15 @@ class SecureSessionService {
 
     _sessions[responsePayload.senderNodeId] = session;
     _pendingHandshakes.remove(responsePayload.senderNodeId);
+    _pendingHandshakes.remove(matchedPendingKey);
+    _sessions[matchedPendingKey] = session;
+    if (peerAddressBook != null) {
+      final alias = peerAddressBook!.getPeerId(responsePayload.senderNodeId);
+      if (alias != null) {
+        _sessions[alias] = session;
+        _pendingHandshakes.remove(alias);
+      }
+    }
 
     return session;
   }

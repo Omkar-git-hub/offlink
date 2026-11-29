@@ -4,6 +4,13 @@ import 'package:cryptography/cryptography.dart';
 class SafetyFingerprintGenerator {
   const SafetyFingerprintGenerator();
 
+  /// Synchronously formats a public key hex string into a concise safety fingerprint (e.g. "a1b2c3...d4e5f6").
+  static String formatShortKey(String hex) {
+    final clean = hex.trim();
+    if (clean.length <= 12) return clean;
+    return '${clean.substring(0, 6)}...${clean.substring(clean.length - 6)}';
+  }
+
   /// Computes a deterministic 60-digit safety number (12 blocks of 5 digits)
   /// from the two parties' identity public keys.
   ///
