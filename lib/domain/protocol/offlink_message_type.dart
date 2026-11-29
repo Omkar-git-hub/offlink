@@ -7,6 +7,8 @@ enum OfflinkMessageType {
   groupMessage,
   groupMembership,
   location,
+  connectionRequest,
+  connectionResponse,
 }
 
 extension OfflinkMessageTypeCodec on OfflinkMessageType {
@@ -28,6 +30,10 @@ extension OfflinkMessageTypeCodec on OfflinkMessageType {
         return 'group_member';
       case OfflinkMessageType.location:
         return 'loc';
+      case OfflinkMessageType.connectionRequest:
+        return 'conn_req';
+      case OfflinkMessageType.connectionResponse:
+        return 'conn_resp';
     }
   }
 
@@ -49,6 +55,10 @@ extension OfflinkMessageTypeCodec on OfflinkMessageType {
         return OfflinkMessageType.groupMembership;
       case 'loc':
         return OfflinkMessageType.location;
+      case 'conn_req':
+        return OfflinkMessageType.connectionRequest;
+      case 'conn_resp':
+        return OfflinkMessageType.connectionResponse;
       default:
         throw FormatException('Unsupported Offlink message type: $value');
     }

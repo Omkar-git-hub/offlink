@@ -13,6 +13,8 @@ void main() {
         OfflinkMessageType.groupMessage: 'group_msg',
         OfflinkMessageType.groupMembership: 'group_member',
         OfflinkMessageType.location: 'loc',
+        OfflinkMessageType.connectionRequest: 'conn_req',
+        OfflinkMessageType.connectionResponse: 'conn_resp',
       };
 
       for (final entry in expectations.entries) {

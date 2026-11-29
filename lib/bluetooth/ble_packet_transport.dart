@@ -30,10 +30,19 @@ class BlePacketTransport implements PacketTransport {
       StreamController<OfflinkPacket>.broadcast();
 
   final Map<String, BlePacketChannel> _channels = <String, BlePacketChannel>{};
+  final Set<String> _peripheralPeers = <String>{};
   StreamSubscription<Uint8List>? _peripheralSubscription;
 
   @override
   Stream<OfflinkPacket> get incomingPackets => _incomingPackets.stream;
+
+  void registerConnectedPeer(String peerId) {
+    _peripheralPeers.add(peerId);
+  }
+
+  void unregisterConnectedPeer(String peerId) {
+    _peripheralPeers.remove(peerId);
+  }
 
   void _initializePeripheral() {
     final peripheral = _peripheralChannel;
@@ -45,6 +54,10 @@ class BlePacketTransport implements PacketTransport {
       try {
         final encoded = utf8.decode(bytes);
         final packet = _codec.decode(encoded);
+
+        if (packet.senderNodeId.isNotEmpty) {
+          _peripheralPeers.add(packet.senderNodeId);
+        }
 
         _incomingPackets.add(packet);
       } catch (_) {
@@ -98,15 +111,18 @@ class BlePacketTransport implements PacketTransport {
   }
 
   Future<void> removePeer(String peerId) async {
+    _peripheralPeers.remove(peerId);
     final channel = _channels.remove(peerId);
 
     await channel?.dispose();
   }
 
-  bool hasChannel(String peerId) => _channels.containsKey(peerId);
+  bool hasChannel(String peerId) =>
+      _channels.containsKey(peerId) || _peripheralPeers.contains(peerId);
 
   @override
-  List<String> get connectedPeerIds => _channels.keys.toList();
+  List<String> get connectedPeerIds =>
+      <String>{..._channels.keys, ..._peripheralPeers}.toList();
 
   Future<void> dispose() async {
     for (final channel in _channels.values) {
@@ -114,6 +130,7 @@ class BlePacketTransport implements PacketTransport {
     }
 
     _channels.clear();
+    _peripheralPeers.clear();
 
     await _peripheralSubscription?.cancel();
     _peripheralSubscription = null;

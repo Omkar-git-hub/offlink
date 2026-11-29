@@ -5,6 +5,7 @@ import 'dart:async';
 import '../../crypto/session/encrypted_payload.dart';
 import '../../crypto/session/secure_session_service.dart';
 import '../identity/identity_manager.dart';
+import '../identity/peer_address_book.dart';
 import '../messaging/chat_message.dart';
 import '../messaging/conversation.dart';
 import '../messaging/conversation_repository.dart';
@@ -30,13 +31,15 @@ class GroupMessageService {
     ConversationRepository? conversationRepository,
     SecureSessionService? secureSessionService,
     PeerSecurityRepository? peerSecurityRepository,
+    PeerAddressBook? peerAddressBook,
   }) : _packetTransport = packetTransport,
        _identityManager = identityManager,
        _groupRepository = groupRepository,
        _messageRepository = messageRepository,
        _conversationRepository = conversationRepository,
        _secureSessionService = secureSessionService,
-       _peerSecurityRepository = peerSecurityRepository {
+       _peerSecurityRepository = peerSecurityRepository,
+       _peerAddressBook = peerAddressBook {
     _subscription = _packetTransport.incomingPackets.listen(
       _handleIncomingPacket,
     );
@@ -49,11 +52,16 @@ class GroupMessageService {
   final ConversationRepository? _conversationRepository;
   final SecureSessionService? _secureSessionService;
   final PeerSecurityRepository? _peerSecurityRepository;
+  final PeerAddressBook? _peerAddressBook;
 
   final StreamController<ChatMessage> _incomingGroupMessagesController =
       StreamController<ChatMessage>.broadcast();
   final StreamController<Group> _groupEventsController =
       StreamController<Group>.broadcast();
+
+  final Map<String, List<GroupMembershipPayload>> _pendingMembershipPayloads =
+      {};
+  final Map<String, List<GroupMessagePayload>> _pendingGroupMessages = {};
 
   StreamSubscription<OfflinkPacket>? _subscription;
 
@@ -301,6 +309,8 @@ class GroupMessageService {
     );
 
     final memberStatuses = <String, ChatMessageStatus>{};
+    _deliveryStatuses[messageId] = memberStatuses;
+
     final payload = GroupMessagePayload(
       messageId: messageId,
       groupId: groupId,
@@ -310,7 +320,6 @@ class GroupMessageService {
       content: content,
       timestamp: now,
     );
-    final payloadStr = payload.encode();
 
     for (final member in members) {
       if (member.memberNodeId == localNodeId) {
@@ -318,56 +327,12 @@ class GroupMessageService {
       }
 
       memberStatuses[member.memberNodeId] = ChatMessageStatus.sending;
-      final packetId = '$messageId-${member.memberNodeId}';
-      _packetToMessageMap[packetId] = messageId;
-
-      String wirePayload;
-      if (_secureSessionService != null) {
-        if (!_secureSessionService.hasSession(member.memberNodeId)) {
-          // Strict privacy preservation: never transmit group message in plaintext
-          // when a cryptographic session service is configured.
-          memberStatuses[member.memberNodeId] = ChatMessageStatus.failed;
-          continue;
-        }
-        try {
-          final encrypted = await _secureSessionService.encrypt(
-            peerNodeId: member.memberNodeId,
-            plaintext: payloadStr,
-            messageId: packetId,
-            senderNodeId: localNodeId,
-            recipientNodeId: member.memberNodeId,
-          );
-          wirePayload = encrypted.encode();
-        } catch (_) {
-          memberStatuses[member.memberNodeId] = ChatMessageStatus.failed;
-          continue;
-        }
-      } else {
-        wirePayload = payloadStr;
-      }
-
-      final packet = OfflinkPacket(
-        messageId: packetId,
-        senderNodeId: localNodeId,
-        recipientNodeId: member.memberNodeId,
-        messageType: OfflinkMessageType.groupMessage,
-        timestamp: now,
-        ttl: 4,
-        payload: wirePayload,
+      await _sendGroupMessagePayloadToMember(
+        memberNodeId: member.memberNodeId,
+        payload: payload,
       );
-
-      try {
-        await _packetTransport.sendPacket(
-          peerId: member.memberNodeId,
-          packet: packet,
-        );
-        memberStatuses[member.memberNodeId] = ChatMessageStatus.sent;
-      } catch (_) {
-        memberStatuses[member.memberNodeId] = ChatMessageStatus.failed;
-      }
     }
 
-    _deliveryStatuses[messageId] = memberStatuses;
     return chatMessage;
   }
 
@@ -378,53 +343,195 @@ class GroupMessageService {
   }) async {
     final localNodeId =
         _identityManager.currentIdentity?.nodeId ?? 'local-node';
-    final payloadStr = payload.encode();
 
     for (final member in members) {
       if (member.memberNodeId == localNodeId) {
         continue;
       }
 
-      final packetId =
-          'grp-ctrl-${payload.action}-${DateTime.now().microsecondsSinceEpoch}-${member.memberNodeId}';
-
-      String wirePayload;
-      if (_secureSessionService != null) {
-        if (!_secureSessionService.hasSession(member.memberNodeId)) {
-          continue;
-        }
-        try {
-          final encrypted = await _secureSessionService.encrypt(
-            peerNodeId: member.memberNodeId,
-            plaintext: payloadStr,
-            messageId: packetId,
-            senderNodeId: localNodeId,
-            recipientNodeId: member.memberNodeId,
-          );
-          wirePayload = encrypted.encode();
-        } catch (_) {
-          continue;
-        }
-      } else {
-        wirePayload = payloadStr;
-      }
-
-      final packet = OfflinkPacket(
-        messageId: packetId,
-        senderNodeId: localNodeId,
-        recipientNodeId: member.memberNodeId,
-        messageType: OfflinkMessageType.groupMembership,
-        timestamp: payload.timestamp,
-        ttl: 4,
-        payload: wirePayload,
+      await _sendMembershipPayloadToMember(
+        memberNodeId: member.memberNodeId,
+        payload: payload,
       );
+    }
+  }
 
+  Future<void> _sendMembershipPayloadToMember({
+    required String memberNodeId,
+    required GroupMembershipPayload payload,
+  }) async {
+    final localNodeId =
+        _identityManager.currentIdentity?.nodeId ?? 'local-node';
+    final payloadStr = payload.encode();
+
+    final packetId =
+        'grp-ctrl-${payload.action}-${DateTime.now().microsecondsSinceEpoch}-$memberNodeId';
+
+    String wirePayload;
+    if (_secureSessionService != null) {
+      if (!_secureSessionService.hasSession(memberNodeId)) {
+        _pendingMembershipPayloads
+            .putIfAbsent(memberNodeId, () => [])
+            .add(payload);
+        await _initiateSessionWithMember(memberNodeId);
+        return;
+      }
       try {
-        await _packetTransport.sendPacket(
-          peerId: member.memberNodeId,
-          packet: packet,
+        final encrypted = await _secureSessionService.encrypt(
+          peerNodeId: memberNodeId,
+          plaintext: payloadStr,
+          messageId: packetId,
+          senderNodeId: localNodeId,
+          recipientNodeId: memberNodeId,
         );
-      } catch (_) {}
+        wirePayload = encrypted.encode();
+      } catch (_) {
+        return;
+      }
+    } else {
+      wirePayload = payloadStr;
+    }
+
+    final packet = OfflinkPacket(
+      messageId: packetId,
+      senderNodeId: localNodeId,
+      recipientNodeId: memberNodeId,
+      messageType: OfflinkMessageType.groupMembership,
+      timestamp: payload.timestamp,
+      ttl: 4,
+      payload: wirePayload,
+    );
+
+    try {
+      final dest =
+          _peerAddressBook?.resolveDestinationPeerId(memberNodeId) ??
+          memberNodeId;
+      await _packetTransport.sendPacket(peerId: dest, packet: packet);
+    } catch (_) {}
+  }
+
+  Future<void> _sendGroupMessagePayloadToMember({
+    required String memberNodeId,
+    required GroupMessagePayload payload,
+  }) async {
+    final localNodeId =
+        _identityManager.currentIdentity?.nodeId ?? 'local-node';
+    final payloadStr = payload.encode();
+    final packetId = '${payload.messageId}-$memberNodeId';
+    _packetToMessageMap[packetId] = payload.messageId;
+
+    String wirePayload;
+    if (_secureSessionService != null) {
+      if (!_secureSessionService.hasSession(memberNodeId)) {
+        _pendingGroupMessages.putIfAbsent(memberNodeId, () => []).add(payload);
+        await _initiateSessionWithMember(memberNodeId);
+        final statuses = _deliveryStatuses[payload.messageId];
+        if (statuses != null) {
+          statuses[memberNodeId] = ChatMessageStatus.sending;
+        }
+        return;
+      }
+      try {
+        final encrypted = await _secureSessionService.encrypt(
+          peerNodeId: memberNodeId,
+          plaintext: payloadStr,
+          messageId: packetId,
+          senderNodeId: localNodeId,
+          recipientNodeId: memberNodeId,
+        );
+        wirePayload = encrypted.encode();
+      } catch (_) {
+        final statuses = _deliveryStatuses[payload.messageId];
+        if (statuses != null) {
+          statuses[memberNodeId] = ChatMessageStatus.failed;
+        }
+        return;
+      }
+    } else {
+      wirePayload = payloadStr;
+    }
+
+    final packet = OfflinkPacket(
+      messageId: packetId,
+      senderNodeId: localNodeId,
+      recipientNodeId: memberNodeId,
+      messageType: OfflinkMessageType.groupMessage,
+      timestamp: payload.timestamp,
+      ttl: 4,
+      payload: wirePayload,
+    );
+
+    try {
+      final dest =
+          _peerAddressBook?.resolveDestinationPeerId(memberNodeId) ??
+          memberNodeId;
+      await _packetTransport.sendPacket(peerId: dest, packet: packet);
+      final statuses = _deliveryStatuses[payload.messageId];
+      if (statuses != null) {
+        statuses[memberNodeId] = ChatMessageStatus.sent;
+      }
+    } catch (_) {
+      final statuses = _deliveryStatuses[payload.messageId];
+      if (statuses != null) {
+        statuses[memberNodeId] = ChatMessageStatus.failed;
+      }
+    }
+  }
+
+  Future<void> _initiateSessionWithMember(String memberNodeId) async {
+    if (_secureSessionService == null ||
+        _secureSessionService.hasSession(memberNodeId)) {
+      return;
+    }
+    final localNodeId =
+        _identityManager.currentIdentity?.nodeId ?? 'local-node';
+    final localName = _identityManager.currentIdentity?.username ?? 'Me';
+
+    try {
+      final handshakeInit = await _secureSessionService.createHandshakeInit(
+        memberNodeId,
+        senderUsername: localName,
+      );
+      final packet = OfflinkPacket(
+        messageId: 'handshake-init-${DateTime.now().microsecondsSinceEpoch}',
+        senderNodeId: localNodeId,
+        recipientNodeId: memberNodeId,
+        messageType: OfflinkMessageType.handshakeInit,
+        timestamp: DateTime.now().toUtc(),
+        ttl: 3,
+        payload: handshakeInit.encode(),
+      );
+      final dest =
+          _peerAddressBook?.resolveDestinationPeerId(memberNodeId) ??
+          memberNodeId;
+      await _packetTransport.sendPacket(peerId: dest, packet: packet);
+    } catch (_) {}
+  }
+
+  Future<void> flushPendingForPeer(String peerNodeId) async {
+    if (_secureSessionService == null ||
+        !_secureSessionService.hasSession(peerNodeId)) {
+      return;
+    }
+
+    final pendingMemberships = _pendingMembershipPayloads.remove(peerNodeId);
+    if (pendingMemberships != null) {
+      for (final payload in pendingMemberships) {
+        await _sendMembershipPayloadToMember(
+          memberNodeId: peerNodeId,
+          payload: payload,
+        );
+      }
+    }
+
+    final pendingMessages = _pendingGroupMessages.remove(peerNodeId);
+    if (pendingMessages != null) {
+      for (final payload in pendingMessages) {
+        await _sendGroupMessagePayloadToMember(
+          memberNodeId: peerNodeId,
+          payload: payload,
+        );
+      }
     }
   }
 
@@ -433,6 +540,11 @@ class GroupMessageService {
     final peerSec = _peerSecurityRepository;
     if (peerSec != null && await peerSec.isPeerBlocked(packet.senderNodeId)) {
       return;
+    }
+
+    if (_secureSessionService != null &&
+        _secureSessionService.hasSession(packet.senderNodeId)) {
+      unawaited(flushPendingForPeer(packet.senderNodeId));
     }
 
     // 1. Process ACKs for group messages

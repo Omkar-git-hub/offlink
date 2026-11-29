@@ -2,6 +2,7 @@
 
 import 'dart:async';
 
+import '../identity/peer_address_book.dart';
 import '../protocol/offlink_message_type.dart';
 import '../protocol/offlink_packet.dart';
 import '../protocol/packet_transport.dart';
@@ -23,6 +24,7 @@ class MeshPacketRouter implements PacketTransport {
     StoreAndForwardManager? storeAndForwardManager,
     this.isPeerBlocked,
     this.floodRateLimiter,
+    this.peerAddressBook,
   }) : _transport = transport,
        _getLocalNodeId = getLocalNodeId,
        _seenCache = seenCache ?? SeenMessageCache(),
@@ -43,6 +45,7 @@ class MeshPacketRouter implements PacketTransport {
   StoreAndForwardManager? storeAndForwardManager;
   final IsPeerBlockedPredicate? isPeerBlocked;
   final FloodRateLimiter? floodRateLimiter;
+  final PeerAddressBook? peerAddressBook;
 
   final StreamController<OfflinkPacket> _inboundPackets =
       StreamController<OfflinkPacket>.broadcast();
@@ -125,6 +128,16 @@ class MeshPacketRouter implements PacketTransport {
 
     final localNodeId = _getLocalNodeId();
 
+    // Register sender in peer address book if fromPeerId is available.
+    if (fromPeerId != null &&
+        peerAddressBook != null &&
+        packet.senderNodeId.isNotEmpty) {
+      peerAddressBook!.registerPeer(
+        peerId: fromPeerId,
+        nodeId: packet.senderNodeId,
+      );
+    }
+
     // 3. Route learning: record path back to sender if valid.
     if (packet.senderNodeId.isNotEmpty && packet.senderNodeId != localNodeId) {
       final hops = defaultTtl >= packet.ttl ? (defaultTtl - packet.ttl + 1) : 1;
@@ -149,7 +162,10 @@ class MeshPacketRouter implements PacketTransport {
     }
 
     final isForLocal =
-        packet.recipientNodeId == localNodeId || packet.recipientNodeId == '*';
+        packet.recipientNodeId == localNodeId ||
+        packet.recipientNodeId == '*' ||
+        packet.messageType == OfflinkMessageType.connectionRequest ||
+        (peerAddressBook?.isLocal(packet.recipientNodeId) ?? false);
 
     if (isForLocal) {
       _inboundPackets.add(packet);
@@ -186,35 +202,49 @@ class MeshPacketRouter implements PacketTransport {
     }
 
     // Determine target peer:
-    final knownRoute = _routingTable.getRoute(forwarded.recipientNodeId);
+    final resolvedRecipient =
+        peerAddressBook?.resolveNodeId(forwarded.recipientNodeId) ??
+        forwarded.recipientNodeId;
+    final knownRoute =
+        _routingTable.getRoute(resolvedRecipient) ??
+        _routingTable.getRoute(forwarded.recipientNodeId);
     final activeNeighbors = connectedPeerIds;
 
     var deliveredOrFlooded = false;
-    if (knownRoute != null &&
-        activeNeighbors.contains(knownRoute.nextHopPeerId)) {
-      final isNextHopBlocked =
-          isPeerBlocked != null &&
-          await isPeerBlocked!(knownRoute.nextHopPeerId);
-      if (!isNextHopBlocked) {
-        // Forward directly to next hop
-        try {
-          await _transport.sendPacket(
-            peerId: knownRoute.nextHopPeerId,
-            packet: forwarded,
-          );
-          deliveredOrFlooded = true;
-        } catch (_) {
-          // Fallback to flood if direct link fails
+    if (knownRoute != null) {
+      final nextHop =
+          peerAddressBook?.resolveDestinationPeerId(knownRoute.nextHopPeerId) ??
+          knownRoute.nextHopPeerId;
+      if (activeNeighbors.contains(nextHop)) {
+        final isNextHopBlocked =
+            isPeerBlocked != null && await isPeerBlocked!(nextHop);
+        if (!isNextHopBlocked) {
+          // Forward directly to next hop
+          try {
+            await _transport.sendPacket(peerId: nextHop, packet: forwarded);
+            deliveredOrFlooded = true;
+          } catch (_) {
+            // Fallback to flood if direct link fails
+            deliveredOrFlooded = await _floodPacket(
+              forwarded,
+              excludePeerId: fromPeerId ?? nextHop,
+            );
+          }
+        } else {
+          // Known next hop is blocked; fall back to flood excluding it
           deliveredOrFlooded = await _floodPacket(
             forwarded,
-            excludePeerId: fromPeerId ?? knownRoute.nextHopPeerId,
+            excludePeerId: fromPeerId ?? nextHop,
           );
         }
       } else {
-        // Known next hop is blocked; fall back to flood excluding it
+        // Next hop not in active neighbors, flood
+        final reverseRoute = _routingTable.getRoute(forwarded.senderNodeId);
+        final excludePeer =
+            fromPeerId ?? reverseRoute?.nextHopPeerId ?? forwarded.senderNodeId;
         deliveredOrFlooded = await _floodPacket(
           forwarded,
-          excludePeerId: fromPeerId ?? knownRoute.nextHopPeerId,
+          excludePeerId: excludePeer,
         );
       }
     } else {
@@ -245,10 +275,10 @@ class MeshPacketRouter implements PacketTransport {
     if (neighbors.isEmpty) {
       // If neighbors list is empty, send via default transport channel
       try {
-        await _transport.sendPacket(
-          peerId: packet.recipientNodeId,
-          packet: packet,
-        );
+        final target =
+            peerAddressBook?.resolveDestinationPeerId(packet.recipientNodeId) ??
+            packet.recipientNodeId;
+        await _transport.sendPacket(peerId: target, packet: packet);
         return true;
       } catch (_) {
         return false;
@@ -281,19 +311,35 @@ class MeshPacketRouter implements PacketTransport {
     // Record our own packet ID in seen cache to prevent loopback processing.
     _seenCache.markSeen(packet.messageId);
 
+    final destinationPeerId =
+        peerAddressBook?.resolveDestinationPeerId(peerId) ?? peerId;
     final activeNeighbors = connectedPeerIds;
 
-    // 1. If explicit peerId is connected, send directly.
+    // 1. If explicit destinationPeerId or peerId is connected, send directly.
+    if (activeNeighbors.contains(destinationPeerId)) {
+      await _transport.sendPacket(peerId: destinationPeerId, packet: packet);
+      return;
+    }
     if (activeNeighbors.contains(peerId)) {
       await _transport.sendPacket(peerId: peerId, packet: packet);
       return;
     }
 
     // 2. If destination route is known and connected, send to next hop.
-    final route = _routingTable.getRoute(packet.recipientNodeId);
-    if (route != null && activeNeighbors.contains(route.nextHopPeerId)) {
-      await _transport.sendPacket(peerId: route.nextHopPeerId, packet: packet);
-      return;
+    final resolvedRecipient =
+        peerAddressBook?.resolveNodeId(packet.recipientNodeId) ??
+        packet.recipientNodeId;
+    final route =
+        _routingTable.getRoute(resolvedRecipient) ??
+        _routingTable.getRoute(packet.recipientNodeId);
+    if (route != null) {
+      final nextHop =
+          peerAddressBook?.resolveDestinationPeerId(route.nextHopPeerId) ??
+          route.nextHopPeerId;
+      if (activeNeighbors.contains(nextHop)) {
+        await _transport.sendPacket(peerId: nextHop, packet: packet);
+        return;
+      }
     }
 
     // 3. Otherwise, flood to all connected peers.

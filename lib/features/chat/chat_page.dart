@@ -59,6 +59,37 @@ class _ChatPageState extends State<ChatPage> {
     return null;
   }
 
+  String get _targetNodeId {
+    if (widget.peer.nodeId != null && widget.peer.nodeId!.isNotEmpty) {
+      return widget.peer.nodeId!;
+    }
+    if (widget.messageService is DirectMessageService) {
+      final book =
+          (widget.messageService as DirectMessageService).peerAddressBook;
+      final mapped = book?.getNodeId(widget.peer.peerId);
+      if (mapped != null && mapped.isNotEmpty) return mapped;
+    }
+    return widget.peer.peerId;
+  }
+
+  bool _matchesPeer(String id) {
+    if (id == widget.peer.peerId) return true;
+    if (widget.peer.nodeId != null && id == widget.peer.nodeId) return true;
+    if (widget.messageService is DirectMessageService) {
+      final book =
+          (widget.messageService as DirectMessageService).peerAddressBook;
+      if (book != null) {
+        final mappedNodeId = book.getNodeId(widget.peer.peerId);
+        if (mappedNodeId != null && id == mappedNodeId) return true;
+        final mappedPeerId = book.getPeerId(id);
+        if (mappedPeerId != null && mappedPeerId == widget.peer.peerId) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   @override
   void initState() {
     super.initState();
@@ -85,10 +116,11 @@ class _ChatPageState extends State<ChatPage> {
 
     if (widget.messageService is DirectMessageService && widget.isConnected) {
       final directService = widget.messageService as DirectMessageService;
-      if (!directService.hasSecureSession(widget.peer.peerId)) {
+      final target = _targetNodeId;
+      if (!directService.hasSecureSession(target)) {
         directService.initiateSecureSession(
           peerId: widget.peer.peerId,
-          recipientNodeId: widget.peer.peerId,
+          recipientNodeId: target,
         );
       }
     }
@@ -97,8 +129,13 @@ class _ChatPageState extends State<ChatPage> {
   Future<void> _loadSecurityStatus() async {
     final repo = _effectiveSecurityRepository;
     if (repo == null) return;
-    final blocked = await repo.isPeerBlocked(widget.peer.peerId);
-    final trust = await repo.getPeerTrust(widget.peer.peerId);
+    final target = _targetNodeId;
+    final blocked =
+        await repo.isPeerBlocked(target) ||
+        await repo.isPeerBlocked(widget.peer.peerId);
+    final trust =
+        await repo.getPeerTrust(target) ??
+        await repo.getPeerTrust(widget.peer.peerId);
     if (mounted) {
       setState(() {
         _isPeerBlocked = blocked;
@@ -199,11 +236,16 @@ class _ChatPageState extends State<ChatPage> {
 
   Future<void> _loadPersistedHistory() async {
     try {
-      final history = await widget.messageRepository!
+      final target = _targetNodeId;
+      final history1 = await widget.messageRepository!
           .getMessagesForConversation(widget.peer.peerId);
+      final history2 = target != widget.peer.peerId
+          ? await widget.messageRepository!.getMessagesForConversation(target)
+          : <ChatMessage>[];
+
       if (!mounted) return;
       setState(() {
-        for (final msg in history) {
+        for (final msg in [...history1, ...history2]) {
           if (!_messages.any((m) => m.id == msg.id)) {
             _messages.add(msg);
           }
@@ -217,21 +259,26 @@ class _ChatPageState extends State<ChatPage> {
   }
 
   void _handleIncomingMessage(ChatMessage message) {
-    if (message.senderNodeId == widget.peer.peerId ||
-        message.recipientNodeId == widget.peer.peerId) {
+    if (_matchesPeer(message.senderNodeId) ||
+        _matchesPeer(message.recipientNodeId) ||
+        _matchesPeer(message.conversationId)) {
       setState(() {
-        if (!_messages.any((m) => m.id == message.id)) {
+        final existingIndex = _messages.indexWhere((m) => m.id == message.id);
+        if (existingIndex >= 0) {
+          _messages[existingIndex] = message;
+        } else {
           _messages.add(message);
         }
+        _messages.sort((a, b) => a.timestamp.compareTo(b.timestamp));
       });
       _scrollToBottom();
     }
   }
 
   void _handleLocationMessage(ChatMessage message) {
-    if (message.conversationId == widget.peer.peerId ||
-        message.senderNodeId == widget.peer.peerId ||
-        message.recipientNodeId == widget.peer.peerId) {
+    if (_matchesPeer(message.conversationId) ||
+        _matchesPeer(message.senderNodeId) ||
+        _matchesPeer(message.recipientNodeId)) {
       setState(() {
         final existingIndex = _messages.indexWhere((m) => m.id == message.id);
         if (existingIndex >= 0) {
@@ -262,9 +309,10 @@ class _ChatPageState extends State<ChatPage> {
     _textController.clear();
 
     try {
+      final target = _targetNodeId;
       final message = await widget.messageService.sendMessage(
         peerId: widget.peer.peerId,
-        recipientNodeId: widget.peer.peerId,
+        recipientNodeId: target,
         content: text,
       );
 
