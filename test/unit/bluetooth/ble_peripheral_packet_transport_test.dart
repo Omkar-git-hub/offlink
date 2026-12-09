@@ -23,6 +23,9 @@ class FakeBlePeripheralPacketChannel implements BlePeripheralPacketChannel {
   bool get isSubscribed => _isSubscribed;
 
   @override
+  int get maxPayloadBytes => 509;
+
+  @override
   Stream<bool> get subscriptionChanges => _subscriptionController.stream;
 
   @override

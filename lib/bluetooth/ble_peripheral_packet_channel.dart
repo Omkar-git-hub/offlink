@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:flutter_ble_peripheral/flutter_ble_peripheral.dart';
 
+import 'ble_packet_framer.dart';
 import 'offlink_ble_service.dart';
 
 /// Thrown when peripheral notification delivery is attempted while no central
@@ -29,6 +30,13 @@ abstract interface class BlePeripheralPacketChannel {
   /// and unsubscribed (`false`).
   Stream<bool> get subscriptionChanges;
 
+  /// Maximum ATT notification payload bytes (`clamp(mtu, 23, 512) - 3`).
+  ///
+  /// Note: `flutter_ble_peripheral` reports `onMtuChanged` and `onDataReceived`
+  /// without a central device address, so peripheral framing assumes a single
+  /// active central connection.
+  int get maxPayloadBytes;
+
   Future<void> sendData(Uint8List data);
 
   Future<void> dispose();
@@ -47,10 +55,12 @@ class FlutterBlePeripheralPacketChannel implements BlePeripheralPacketChannel {
 
   StreamSubscription<GattSubscription>? _characteristicSubSubscription;
   StreamSubscription<PeripheralState>? _peripheralStateSubscription;
+  StreamSubscription<int>? _mtuSubscription;
 
   bool _isSubscribed = false;
   bool _disposed = false;
   int _stateSeq = 0;
+  int _maxPayloadBytes = BleFramingConstants.minPayloadBytes;
 
   @override
   Stream<Uint8List> get incomingData => _peripheral.onDataReceived;
@@ -61,7 +71,15 @@ class FlutterBlePeripheralPacketChannel implements BlePeripheralPacketChannel {
   @override
   Stream<bool> get subscriptionChanges => _subscriptionChangesController.stream;
 
+  @override
+  int get maxPayloadBytes => _maxPayloadBytes;
+
   void _initListeners() {
+    _mtuSubscription = _peripheral.onMtuChanged.listen((mtu) {
+      if (_disposed) return;
+      _maxPayloadBytes = BleFramingConstants.maxPayloadForMtu(mtu);
+    });
+
     _characteristicSubSubscription = _peripheral
         .onCharacteristicSubscriptionChanged
         .listen((sub) {
@@ -123,6 +141,9 @@ class FlutterBlePeripheralPacketChannel implements BlePeripheralPacketChannel {
       return;
     }
     _isSubscribed = subscribed;
+    if (!subscribed) {
+      _maxPayloadBytes = BleFramingConstants.minPayloadBytes;
+    }
     if (!_subscriptionChangesController.isClosed) {
       _subscriptionChangesController.add(subscribed);
     }
@@ -168,6 +189,8 @@ class FlutterBlePeripheralPacketChannel implements BlePeripheralPacketChannel {
     _characteristicSubSubscription = null;
     await _peripheralStateSubscription?.cancel();
     _peripheralStateSubscription = null;
+    await _mtuSubscription?.cancel();
+    _mtuSubscription = null;
     if (!_subscriptionChangesController.isClosed) {
       await _subscriptionChangesController.close();
     }

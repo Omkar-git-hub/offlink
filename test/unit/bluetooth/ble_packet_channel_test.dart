@@ -18,6 +18,9 @@ class StubBlePacketChannel implements BlePacketChannel {
   bool get isReady => initialized && !disposed;
 
   @override
+  int get maxPayloadBytes => 509;
+
+  @override
   Future<void> initialize() async {
     initialized = true;
   }

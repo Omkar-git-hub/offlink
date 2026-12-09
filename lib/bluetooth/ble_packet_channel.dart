@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 
+import 'ble_packet_framer.dart';
 import 'offlink_ble_service.dart';
 
 abstract interface class BlePacketChannel {
@@ -19,6 +20,9 @@ abstract interface class BlePacketChannel {
   /// Whether the channel has completed service discovery, characteristic
   /// resolution, and notification subscription on an active connection.
   bool get isReady;
+
+  /// Maximum ATT payload bytes per write (`clamp(mtu, 23, 512) - 3`).
+  int get maxPayloadBytes;
 
   Future<void> initialize();
 
@@ -39,6 +43,7 @@ class FlutterBluePlusPacketChannel implements BlePacketChannel {
 
   StreamSubscription<List<int>>? _notificationSubscription;
   StreamSubscription<BluetoothConnectionState>? _connectionStateSubscription;
+  StreamSubscription<int>? _mtuSubscription;
 
   final StreamController<Uint8List> _incomingPackets =
       StreamController<Uint8List>.broadcast();
@@ -55,7 +60,11 @@ class FlutterBluePlusPacketChannel implements BlePacketChannel {
   bool _disposed = false;
   bool _hasNotifiedDisconnect = false;
   int _sessionEpoch = 0;
+  int _maxPayloadBytes = BleFramingConstants.minPayloadBytes;
   Future<void>? _initializingFuture;
+
+  @override
+  int get maxPayloadBytes => _maxPayloadBytes;
 
   @override
   bool get isReady =>
@@ -96,6 +105,9 @@ class FlutterBluePlusPacketChannel implements BlePacketChannel {
     _notificationSubscription = null;
     await _connectionStateSubscription?.cancel();
     _connectionStateSubscription = null;
+    await _mtuSubscription?.cancel();
+    _mtuSubscription = null;
+    _maxPayloadBytes = BleFramingConstants.minPayloadBytes;
     _txCharacteristic = null;
     _rxCharacteristic = null;
 
@@ -113,10 +125,23 @@ class FlutterBluePlusPacketChannel implements BlePacketChannel {
       }
     });
 
+    _mtuSubscription = _device.mtu.listen((mtu) {
+      if (_disposed || epoch != _sessionEpoch) {
+        return;
+      }
+      _maxPayloadBytes = BleFramingConstants.maxPayloadForMtu(mtu);
+    });
+
     try {
-      await _device.requestMtu(512);
+      final negotiated = await _device.requestMtu(512);
+      if (!_disposed && epoch == _sessionEpoch) {
+        _maxPayloadBytes = BleFramingConstants.maxPayloadForMtu(negotiated);
+      }
     } catch (_) {
-      // Ignore if MTU negotiation is not supported on this device/platform.
+      // Fall back to current cached MTU or minimum 23 (20-byte payload).
+      if (!_disposed && epoch == _sessionEpoch) {
+        _maxPayloadBytes = BleFramingConstants.maxPayloadForMtu(_device.mtuNow);
+      }
     }
 
     if (_disposed || epoch != _sessionEpoch || !_device.isConnected) {
@@ -268,6 +293,8 @@ class FlutterBluePlusPacketChannel implements BlePacketChannel {
 
     await _connectionStateSubscription?.cancel();
     _connectionStateSubscription = null;
+    await _mtuSubscription?.cancel();
+    _mtuSubscription = null;
     await _notificationSubscription?.cancel();
     _notificationSubscription = null;
 

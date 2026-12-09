@@ -49,6 +49,9 @@ class _TrackingBlePacketChannel implements BlePacketChannel {
   bool get isReady => _ready && !isDisposed;
 
   @override
+  int get maxPayloadBytes => 509;
+
+  @override
   Future<void> initialize() async {
     initializeCount++;
     if (failOnInitialize) {
@@ -112,6 +115,9 @@ class _TrackingPeripheralChannel implements BlePeripheralPacketChannel {
 
   @override
   bool get isSubscribed => _subscribed && !isDisposed;
+
+  @override
+  int get maxPayloadBytes => 509;
 
   @override
   Stream<bool> get subscriptionChanges => _subscriptionController.stream;

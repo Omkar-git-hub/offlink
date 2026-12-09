@@ -139,6 +139,9 @@ class _FakeCentralChannel implements BlePacketChannel {
   bool get isReady => _ready && !_disposed;
 
   @override
+  int get maxPayloadBytes => 509;
+
+  @override
   Future<void> initialize() async {
     _ready = true;
   }
@@ -182,6 +185,9 @@ class _FakePeripheralChannel implements BlePeripheralPacketChannel {
 
   @override
   bool get isSubscribed => false;
+
+  @override
+  int get maxPayloadBytes => 509;
 
   @override
   Stream<bool> get subscriptionChanges => _subs.stream;
