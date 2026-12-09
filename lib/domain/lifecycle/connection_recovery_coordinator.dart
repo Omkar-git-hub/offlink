@@ -44,6 +44,7 @@ class ConnectionRecoveryCoordinator {
     this.backgroundMaxAttempts = 3,
     this.backgroundInitialDelay = const Duration(seconds: 5),
     this.isPeerBlocked,
+    this.onPrepareChannel,
     Random? random,
   }) : _connection = connection,
        minAttemptSpacing =
@@ -62,6 +63,12 @@ class ConnectionRecoveryCoordinator {
   final int backgroundMaxAttempts;
   final Duration backgroundInitialDelay;
   final bool Function(String peerId)? isPeerBlocked;
+
+  /// Optional callback invoked after physical BLE connection succeeds to
+  /// rediscover services, resolve characteristics, and re-enable notifications
+  /// before marking the peer as connected/ready.
+  Future<void> Function(String peerId)? onPrepareChannel;
+
   final Random _random;
 
   final Map<String, BlePeer> _trackedPeers = <String, BlePeer>{};
@@ -210,6 +217,9 @@ class ConnectionRecoveryCoordinator {
 
     try {
       await _connection.connect(peer);
+      if (onPrepareChannel != null) {
+        await onPrepareChannel!(peer.peerId);
+      }
       onPeerConnected(peer.peerId);
     } catch (error) {
       _inFlightConnects.remove(peer.peerId);

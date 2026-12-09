@@ -12,6 +12,12 @@ class StubBlePacketChannel implements BlePacketChannel {
   Stream<Uint8List> get incomingPackets => const Stream.empty();
 
   @override
+  Stream<void> get disconnected => const Stream.empty();
+
+  @override
+  bool get isReady => initialized && !disposed;
+
+  @override
   Future<void> initialize() async {
     initialized = true;
   }

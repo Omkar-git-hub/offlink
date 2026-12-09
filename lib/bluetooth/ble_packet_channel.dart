@@ -12,6 +12,14 @@ abstract interface class BlePacketChannel {
 
   Stream<Uint8List> get incomingPackets;
 
+  /// Emits when the underlying GATT connection drops and this channel is no
+  /// longer usable.
+  Stream<void> get disconnected;
+
+  /// Whether the channel has completed service discovery, characteristic
+  /// resolution, and notification subscription on an active connection.
+  bool get isReady;
+
   Future<void> initialize();
 
   Future<void> sendBytes(Uint8List data);
@@ -30,20 +38,80 @@ class FlutterBluePlusPacketChannel implements BlePacketChannel {
   BluetoothCharacteristic? _rxCharacteristic;
 
   StreamSubscription<List<int>>? _notificationSubscription;
+  StreamSubscription<BluetoothConnectionState>? _connectionStateSubscription;
 
   final StreamController<Uint8List> _incomingPackets =
       StreamController<Uint8List>.broadcast();
+  final StreamController<void> _disconnectedController =
+      StreamController<void>.broadcast();
 
   @override
   Stream<Uint8List> get incomingPackets => _incomingPackets.stream;
 
+  @override
+  Stream<void> get disconnected => _disconnectedController.stream;
+
   bool _initialized = false;
+  bool _disposed = false;
+  bool _hasNotifiedDisconnect = false;
+  int _sessionEpoch = 0;
+  Future<void>? _initializingFuture;
 
   @override
-  Future<void> initialize() async {
-    if (_initialized) {
-      return;
+  bool get isReady =>
+      _initialized &&
+      !_disposed &&
+      _txCharacteristic != null &&
+      _rxCharacteristic != null &&
+      _device.isConnected;
+
+  @override
+  Future<void> initialize() {
+    if (_disposed) {
+      return Future<void>.error(
+        StateError('Cannot initialize a disposed BLE packet channel.'),
+      );
     }
+    if (isReady) {
+      return Future<void>.value();
+    }
+    final inFlight = _initializingFuture;
+    if (inFlight != null) {
+      return inFlight;
+    }
+
+    final future = _initializeInternal().whenComplete(() {
+      _initializingFuture = null;
+    });
+    _initializingFuture = future;
+    return future;
+  }
+
+  Future<void> _initializeInternal() async {
+    final epoch = ++_sessionEpoch;
+    _initialized = false;
+    _hasNotifiedDisconnect = false;
+
+    await _notificationSubscription?.cancel();
+    _notificationSubscription = null;
+    await _connectionStateSubscription?.cancel();
+    _connectionStateSubscription = null;
+    _txCharacteristic = null;
+    _rxCharacteristic = null;
+
+    if (!_device.isConnected) {
+      throw StateError('BLE device ${_device.remoteId.str} is not connected.');
+    }
+
+    _connectionStateSubscription = _device.connectionState.listen((state) {
+      if (_disposed || epoch != _sessionEpoch) {
+        return;
+      }
+      if (state == BluetoothConnectionState.disconnected &&
+          (_initialized || !_device.isConnected)) {
+        _handleTransportDisconnected(epoch);
+      }
+    });
 
     try {
       await _device.requestMtu(512);
@@ -51,10 +119,22 @@ class FlutterBluePlusPacketChannel implements BlePacketChannel {
       // Ignore if MTU negotiation is not supported on this device/platform.
     }
 
+    if (_disposed || epoch != _sessionEpoch || !_device.isConnected) {
+      throw StateError(
+        'BLE connection was lost during MTU negotiation for ${_device.remoteId.str}.',
+      );
+    }
+
     BluetoothService? offlinkService;
     const maxAttempts = 3;
 
     for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (_disposed || epoch != _sessionEpoch || !_device.isConnected) {
+        throw StateError(
+          'BLE connection was lost during service discovery for ${_device.remoteId.str}.',
+        );
+      }
+
       List<BluetoothService> services = [];
       try {
         services = await _device.discoverServices();
@@ -84,40 +164,57 @@ class FlutterBluePlusPacketChannel implements BlePacketChannel {
       }
     }
 
+    if (_disposed || epoch != _sessionEpoch || !_device.isConnected) {
+      throw StateError(
+        'BLE connection was lost before characteristics could be resolved for ${_device.remoteId.str}.',
+      );
+    }
+
     if (offlinkService == null) {
       throw OfflinkBleServiceNotFoundException(_device.remoteId.str);
     }
+
+    BluetoothCharacteristic? txChar;
+    BluetoothCharacteristic? rxChar;
 
     for (final characteristic in offlinkService.characteristics) {
       if (_matchesUuid(
         characteristic.uuid,
         OfflinkBleService.txCharacteristicUuid,
       )) {
-        _txCharacteristic = characteristic;
+        txChar = characteristic;
       }
 
       if (_matchesUuid(
         characteristic.uuid,
         OfflinkBleService.rxCharacteristicUuid,
       )) {
-        _rxCharacteristic = characteristic;
+        rxChar = characteristic;
       }
     }
 
-    if (_txCharacteristic == null) {
+    if (txChar == null) {
       throw StateError('Offlink TX characteristic was not found.');
     }
 
-    if (_rxCharacteristic == null) {
+    if (rxChar == null) {
       throw StateError('Offlink RX characteristic was not found.');
     }
 
-    await _txCharacteristic!.setNotifyValue(true);
+    await txChar.setNotifyValue(true);
 
-    _notificationSubscription = _txCharacteristic!.onValueReceived.listen((
-      value,
-    ) {
-      if (value.isEmpty) {
+    if (_disposed || epoch != _sessionEpoch || !_device.isConnected) {
+      throw StateError(
+        'BLE connection was lost while enabling notifications for ${_device.remoteId.str}.',
+      );
+    }
+
+    _txCharacteristic = txChar;
+    _rxCharacteristic = rxChar;
+
+    await _notificationSubscription?.cancel();
+    _notificationSubscription = txChar.onValueReceived.listen((value) {
+      if (_disposed || epoch != _sessionEpoch || value.isEmpty) {
         return;
       }
 
@@ -127,9 +224,24 @@ class FlutterBluePlusPacketChannel implements BlePacketChannel {
     _initialized = true;
   }
 
+  void _handleTransportDisconnected(int epoch) {
+    if (_disposed || epoch != _sessionEpoch || _hasNotifiedDisconnect) {
+      return;
+    }
+    _hasNotifiedDisconnect = true;
+    _initialized = false;
+    _txCharacteristic = null;
+    _rxCharacteristic = null;
+    unawaited(_notificationSubscription?.cancel());
+    _notificationSubscription = null;
+    if (!_disconnectedController.isClosed) {
+      _disconnectedController.add(null);
+    }
+  }
+
   @override
   Future<void> sendBytes(Uint8List data) async {
-    if (!_initialized || _rxCharacteristic == null) {
+    if (!isReady) {
       throw StateError('BLE packet channel has not been initialized.');
     }
 
@@ -147,16 +259,27 @@ class FlutterBluePlusPacketChannel implements BlePacketChannel {
 
   @override
   Future<void> dispose() async {
+    if (_disposed) {
+      return;
+    }
+    _disposed = true;
+    _sessionEpoch++;
+    _initialized = false;
+
+    await _connectionStateSubscription?.cancel();
+    _connectionStateSubscription = null;
     await _notificationSubscription?.cancel();
     _notificationSubscription = null;
 
     if (!_incomingPackets.isClosed) {
       await _incomingPackets.close();
     }
+    if (!_disconnectedController.isClosed) {
+      await _disconnectedController.close();
+    }
 
     _txCharacteristic = null;
     _rxCharacteristic = null;
-    _initialized = false;
   }
 
   static bool _matchesUuid(Guid guid, String targetUuid) {

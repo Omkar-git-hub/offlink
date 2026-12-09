@@ -29,6 +29,7 @@ class DirectMessageService implements MessageService {
     SecureSessionService? secureSessionService,
     PeerSecurityRepository? peerSecurityRepository,
     PeerAddressBook? peerAddressBook,
+    this.onPendingMessageQueued,
   }) : _packetTransport = packetTransport,
        _identityManager = identityManager,
        _messageRepository = messageRepository,
@@ -48,6 +49,10 @@ class DirectMessageService implements MessageService {
   final SecureSessionService? _secureSessionService;
   final PeerSecurityRepository? _peerSecurityRepository;
   final PeerAddressBook? _peerAddressBook;
+
+  /// Optional callback invoked after an outgoing message fails immediate
+  /// transport and remains persisted in the pending queue for retry.
+  void Function()? onPendingMessageQueued;
 
   PeerSecurityRepository? get peerSecurityRepository => _peerSecurityRepository;
   IdentityManager get identityManager => _identityManager;
@@ -630,6 +635,10 @@ class DirectMessageService implements MessageService {
       await _packetTransport.sendPacket(peerId: peerId, packet: packet);
     } catch (_) {
       // Saved in offline message queue; recovery service will retry when connected
+    } finally {
+      // Wake recovery service so ACK timeouts and transport failures are retried
+      // even when MeshPacketRouter handles offline queuing without throwing.
+      onPendingMessageQueued?.call();
     }
 
     return message;
