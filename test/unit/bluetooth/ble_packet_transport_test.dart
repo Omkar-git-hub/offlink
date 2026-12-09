@@ -15,6 +15,8 @@ import 'package:offlink/domain/protocol/packet_transport.dart';
 class FakeBlePacketChannel implements BlePacketChannel {
   final StreamController<Uint8List> _incomingController =
       StreamController<Uint8List>.broadcast();
+  final StreamController<void> _disconnectedController =
+      StreamController<void>.broadcast();
 
   final List<Uint8List> sentBytesList = <Uint8List>[];
   bool isInitialized = false;
@@ -24,13 +26,22 @@ class FakeBlePacketChannel implements BlePacketChannel {
   Stream<Uint8List> get incomingPackets => _incomingController.stream;
 
   @override
+  Stream<void> get disconnected => _disconnectedController.stream;
+
+  @override
+  bool get isReady => isInitialized && !isDisposed;
+
+  @override
+  int get maxPayloadBytes => 509;
+
+  @override
   Future<void> initialize() async {
     isInitialized = true;
   }
 
   @override
   Future<void> sendBytes(Uint8List data) async {
-    if (!isInitialized) {
+    if (!isReady) {
       throw StateError('Channel not initialized');
     }
     sentBytesList.add(data);
@@ -45,25 +56,57 @@ class FakeBlePacketChannel implements BlePacketChannel {
     _incomingController.add(bytes);
   }
 
+  void simulateDisconnect() {
+    isInitialized = false;
+    if (!_disconnectedController.isClosed) {
+      _disconnectedController.add(null);
+    }
+  }
+
   @override
   Future<void> dispose() async {
     isDisposed = true;
+    isInitialized = false;
     await _incomingController.close();
+    await _disconnectedController.close();
   }
 }
 
 class FakeBlePeripheralPacketChannel implements BlePeripheralPacketChannel {
   final StreamController<Uint8List> _incomingController =
       StreamController<Uint8List>.broadcast();
+  final StreamController<bool> _subscriptionController =
+      StreamController<bool>.broadcast();
 
   final List<Uint8List> sentDataList = <Uint8List>[];
+  bool _isSubscribed = true;
   bool isDisposed = false;
 
   @override
   Stream<Uint8List> get incomingData => _incomingController.stream;
 
   @override
+  bool get isSubscribed => _isSubscribed && !isDisposed;
+
+  @override
+  int get maxPayloadBytes => 509;
+
+  @override
+  Stream<bool> get subscriptionChanges => _subscriptionController.stream;
+
+  void setSubscribed(bool value) {
+    if (_isSubscribed == value) return;
+    _isSubscribed = value;
+    if (!_subscriptionController.isClosed) {
+      _subscriptionController.add(value);
+    }
+  }
+
+  @override
   Future<void> sendData(Uint8List data) async {
+    if (!isSubscribed) {
+      throw const BlePeripheralNotSubscribedException();
+    }
     sentDataList.add(data);
   }
 
@@ -71,9 +114,12 @@ class FakeBlePeripheralPacketChannel implements BlePeripheralPacketChannel {
     _incomingController.add(data);
   }
 
+  @override
   Future<void> dispose() async {
     isDisposed = true;
+    _isSubscribed = false;
     await _incomingController.close();
+    await _subscriptionController.close();
   }
 }
 

@@ -10,11 +10,23 @@ import 'package:offlink/domain/protocol/offlink_packet.dart';
 class FakeBlePeripheralPacketChannel implements BlePeripheralPacketChannel {
   final StreamController<Uint8List> _incomingController =
       StreamController<Uint8List>.broadcast();
+  final StreamController<bool> _subscriptionController =
+      StreamController<bool>.broadcast();
 
   final List<Uint8List> sentData = <Uint8List>[];
+  final bool _isSubscribed = true;
 
   @override
   Stream<Uint8List> get incomingData => _incomingController.stream;
+
+  @override
+  bool get isSubscribed => _isSubscribed;
+
+  @override
+  int get maxPayloadBytes => 509;
+
+  @override
+  Stream<bool> get subscriptionChanges => _subscriptionController.stream;
 
   @override
   Future<void> sendData(Uint8List data) async {
@@ -25,8 +37,10 @@ class FakeBlePeripheralPacketChannel implements BlePeripheralPacketChannel {
     _incomingController.add(data);
   }
 
+  @override
   Future<void> dispose() async {
     await _incomingController.close();
+    await _subscriptionController.close();
   }
 }
 

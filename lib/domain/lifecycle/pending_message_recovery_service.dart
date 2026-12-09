@@ -3,6 +3,7 @@
 import 'dart:async';
 import 'dart:math';
 
+import '../identity/peer_address_book.dart';
 import '../messaging/chat_message.dart';
 import '../messaging/direct_message_service.dart';
 import '../messaging/message_repository.dart';
@@ -14,6 +15,7 @@ class PendingMessageRecoveryService {
   PendingMessageRecoveryService({
     required DirectMessageService messageService,
     required MessageRepository messageRepository,
+    this.peerAddressBook,
     this.ackTimeout = const Duration(seconds: 5),
     this.maxRetries = 5,
     this.checkInterval = const Duration(seconds: 10),
@@ -33,6 +35,7 @@ class PendingMessageRecoveryService {
 
   final DirectMessageService _messageService;
   final MessageRepository _messageRepository;
+  final PeerAddressBook? peerAddressBook;
   final Duration ackTimeout;
   final int maxRetries;
   final Duration checkInterval;
@@ -86,11 +89,31 @@ class PendingMessageRecoveryService {
     _periodicTimer = null;
   }
 
+  String? _resolveTargetNodeId(String peerOrNodeId) {
+    final book = peerAddressBook;
+    if (book == null) {
+      return peerOrNodeId;
+    }
+    final mappedNodeId = book.getNodeId(peerOrNodeId);
+    if (mappedNodeId != null && mappedNodeId.isNotEmpty) {
+      return mappedNodeId;
+    }
+    if (book.getPeerId(peerOrNodeId) != null) {
+      return peerOrNodeId;
+    }
+    return null;
+  }
+
   /// Triggers an immediate retry flush for unacknowledged messages
-  /// targeting a newly connected or discovered [recipientNodeId].
+  /// targeting a newly connected or discovered [recipientNodeId] (or BLE peerId
+  /// resolved via [peerAddressBook]).
   Future<int> onPeerOrRouteAvailable(String recipientNodeId) async {
+    final resolvedNodeId = _resolveTargetNodeId(recipientNodeId);
+    if (resolvedNodeId == null) {
+      return 0;
+    }
     final count = await processPendingMessages(
-      targetRecipientNodeId: recipientNodeId,
+      targetRecipientNodeId: resolvedNodeId,
     );
     if (count > 0 || _retryCounts.isNotEmpty) {
       _ensurePeriodicTimerRunning();

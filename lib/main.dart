@@ -165,11 +165,29 @@ Future<void> main() async {
   final connectionRecovery = ConnectionRecoveryCoordinator(
     connection: bleConnection,
     isPeerBlocked: securityRepository.isPeerBlockedSync,
+    onPrepareChannel: (peerId) => packetTransport.initializePeer(peerId),
   );
   final pendingMessageRecovery = PendingMessageRecoveryService(
     messageService: messageService,
     messageRepository: messageRepository,
+    peerAddressBook: peerAddressBook,
   );
+  messageService.onPendingMessageQueued =
+      pendingMessageRecovery.notifyPendingMessageQueued;
+  packetTransport.onPeerDisconnected = (peerId) {
+    meshPacketRouter.removePeer(peerId);
+    connectionRecovery.onPeerDisconnected(peerId);
+  };
+  packetTransport.onPeerReady = (peerId) {
+    meshPacketRouter.addDirectNeighbor(peerId);
+    final resolvedNodeId = peerAddressBook.getNodeId(peerId);
+    if (resolvedNodeId != null) {
+      meshPacketRouter.addDirectNeighbor(resolvedNodeId);
+      pendingMessageRecovery.onPeerOrRouteAvailable(resolvedNodeId);
+    } else if (peerAddressBook.getPeerId(peerId) != null) {
+      pendingMessageRecovery.onPeerOrRouteAvailable(peerId);
+    }
+  };
   final lifecycleCoordinator = AppLifecycleCoordinator(
     lifecycleManager: lifecycleManager,
     backgroundService: backgroundService,

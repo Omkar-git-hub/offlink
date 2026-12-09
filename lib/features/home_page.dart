@@ -78,6 +78,9 @@ class _HomePageState extends State<HomePage> {
 
   StreamSubscription<BleDiscoveryEvent>? _discoverySubscription;
   StreamSubscription<dynamic>? _connectionSubscription;
+  StreamSubscription<({String peerId, bool connected})>?
+  _transportConnectionSubscription;
+  StreamSubscription<RecoveryEvent>? _recoverySubscription;
   StreamSubscription<dynamic>? _incomingPacketSubscription;
   StreamSubscription<List<BlockedPeer>>? _blockedPeersSubscription;
   StreamSubscription<({String peerId, String username})>?
@@ -139,6 +142,17 @@ class _HomePageState extends State<HomePage> {
 
     _discoverySubscription = _discovery.discoveryEvents.listen(
       _handleDiscoveryEvent,
+    );
+
+    _connectedPeerIds.addAll(widget.packetTransport.connectedPeerIds);
+
+    _transportConnectionSubscription = widget
+        .packetTransport
+        .peerConnectionEvents
+        .listen(_handleTransportPeerConnectionEvent);
+
+    _recoverySubscription = widget.connectionRecovery?.recoveryEvents.listen(
+      _handleRecoveryEvent,
     );
 
     _connectionSubscription = widget.bleConnection.connectionStates.listen((_) {
@@ -237,6 +251,63 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
+  void _handleTransportPeerConnectionEvent(
+    ({String peerId, bool connected}) event,
+  ) {
+    if (!mounted || _isDisposed) {
+      return;
+    }
+
+    final matchingIds = <String>{event.peerId};
+    for (final peer in _nearbyPeers) {
+      if (peer.peerId == event.peerId || peer.nodeId == event.peerId) {
+        matchingIds.add(peer.peerId);
+      }
+    }
+
+    var changed = false;
+    if (event.connected) {
+      if (!widget.packetTransport.hasChannel(event.peerId)) {
+        return;
+      }
+      for (final id in matchingIds) {
+        if (_connectedPeerIds.add(id)) {
+          changed = true;
+        }
+        if (_connectingPeerIds.remove(id)) {
+          changed = true;
+        }
+      }
+    } else {
+      for (final id in matchingIds) {
+        if (_connectedPeerIds.remove(id)) {
+          changed = true;
+        }
+      }
+    }
+
+    if (changed) {
+      setState(() {});
+    }
+  }
+
+  void _handleRecoveryEvent(RecoveryEvent event) {
+    if (!mounted || _isDisposed) {
+      return;
+    }
+    if (event.type == RecoveryEventType.maxAttemptsReached ||
+        event.type == RecoveryEventType.cancelled) {
+      if (widget.packetTransport.hasChannel(event.peerId)) {
+        return;
+      }
+      final removedConnected = _connectedPeerIds.remove(event.peerId);
+      final removedConnecting = _connectingPeerIds.remove(event.peerId);
+      if (removedConnected || removedConnecting) {
+        setState(() {});
+      }
+    }
+  }
+
   void _handleDiscoveryEvent(BleDiscoveryEvent event) {
     if (!mounted || _isDisposed) {
       return;
@@ -265,10 +336,11 @@ class _HomePageState extends State<HomePage> {
           );
         }
       } else if (event.type == BleDiscoveryEventType.lost) {
-        _nearbyPeers.removeWhere((peer) => peer.peerId == event.peer.peerId);
-
-        _connectingPeerIds.remove(event.peer.peerId);
-        _connectedPeerIds.remove(event.peer.peerId);
+        if (!widget.packetTransport.hasChannel(event.peer.peerId)) {
+          _nearbyPeers.removeWhere((peer) => peer.peerId == event.peer.peerId);
+          _connectingPeerIds.remove(event.peer.peerId);
+          _connectedPeerIds.remove(event.peer.peerId);
+        }
       }
     });
   }
@@ -814,6 +886,8 @@ class _HomePageState extends State<HomePage> {
 
     _discoverySubscription?.cancel();
     _connectionSubscription?.cancel();
+    _transportConnectionSubscription?.cancel();
+    _recoverySubscription?.cancel();
     _incomingPacketSubscription?.cancel();
     _blockedPeersSubscription?.cancel();
     _peerIdentitySubscription?.cancel();
