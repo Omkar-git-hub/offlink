@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../domain/group/group.dart';
 import '../../domain/group/group_member.dart';
@@ -512,6 +513,22 @@ class _GroupChatPageState extends State<GroupChatPage> {
     );
   }
 
+  Future<void> _copyMessageText(String content) async {
+    await Clipboard.setData(ClipboardData(text: content));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Message copied'),
+        duration: Duration(seconds: 2),
+      ),
+    );
+  }
+
+  String _formatTime(DateTime timestamp) {
+    final local = timestamp.toLocal();
+    return '${local.hour.toString().padLeft(2, '0')}:${local.minute.toString().padLeft(2, '0')}';
+  }
+
   Widget _buildMessageBubble(ChatMessage message) {
     if (LocationPayload.isLocationMessage(message.content)) {
       try {
@@ -522,6 +539,11 @@ class _GroupChatPageState extends State<GroupChatPage> {
 
     final isOutgoing = message.isOutgoing;
     final colorScheme = Theme.of(context).colorScheme;
+    final metaColor =
+        (isOutgoing
+                ? colorScheme.onPrimaryContainer
+                : colorScheme.onSurfaceVariant)
+            .withValues(alpha: 0.72);
 
     String? senderName;
     if (!isOutgoing) {
@@ -541,64 +563,73 @@ class _GroupChatPageState extends State<GroupChatPage> {
 
     return Align(
       alignment: isOutgoing ? Alignment.centerRight : Alignment.centerLeft,
-      child: Container(
-        constraints: BoxConstraints(
-          maxWidth: MediaQuery.of(context).size.width * 0.75,
-        ),
-        margin: const EdgeInsets.symmetric(vertical: 4),
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-        decoration: BoxDecoration(
-          color: isOutgoing
-              ? colorScheme.primaryContainer
-              : colorScheme.surfaceContainerHighest,
-          borderRadius: BorderRadius.circular(16),
-        ),
-        child: Column(
-          crossAxisAlignment: isOutgoing
-              ? CrossAxisAlignment.end
-              : CrossAxisAlignment.start,
-          children: [
-            if (!isOutgoing && senderName != null) ...[
-              Text(
-                senderName,
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.bold,
-                  color: colorScheme.primary,
-                ),
-              ),
-              const SizedBox(height: 2),
-            ],
-            Text(
-              message.content,
-              style: TextStyle(
-                fontSize: 15,
-                color: isOutgoing
-                    ? colorScheme.onPrimaryContainer
-                    : colorScheme.onSurfaceVariant,
-              ),
+      child: GestureDetector(
+        onLongPress: () => _copyMessageText(message.content),
+        child: Container(
+          constraints: BoxConstraints(
+            maxWidth: MediaQuery.of(context).size.width * 0.76,
+          ),
+          margin: const EdgeInsets.symmetric(vertical: 4),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          decoration: BoxDecoration(
+            color: isOutgoing
+                ? colorScheme.primaryContainer
+                : colorScheme.surfaceContainerHighest,
+            borderRadius: BorderRadius.only(
+              topLeft: const Radius.circular(16),
+              topRight: const Radius.circular(16),
+              bottomLeft: Radius.circular(isOutgoing ? 16 : 4),
+              bottomRight: Radius.circular(isOutgoing ? 4 : 16),
             ),
-            const SizedBox(height: 4),
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
+          ),
+          child: Column(
+            crossAxisAlignment: isOutgoing
+                ? CrossAxisAlignment.end
+                : CrossAxisAlignment.start,
+            children: [
+              if (!isOutgoing && senderName != null) ...[
                 Text(
-                  '${message.timestamp.hour.toString().padLeft(2, '0')}:${message.timestamp.minute.toString().padLeft(2, '0')}',
-                  style: TextStyle(fontSize: 10, color: colorScheme.outline),
+                  senderName,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.bold,
+                    color: colorScheme.primary,
+                  ),
                 ),
-                if (isOutgoing) ...[
-                  const SizedBox(width: 4),
-                  _buildDeliveryStatusIcon(message),
-                ],
+                const SizedBox(height: 2),
               ],
-            ),
-          ],
+              SelectableText(
+                message.content,
+                style: TextStyle(
+                  fontSize: 15,
+                  color: isOutgoing
+                      ? colorScheme.onPrimaryContainer
+                      : colorScheme.onSurface,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    _formatTime(message.timestamp),
+                    style: TextStyle(fontSize: 11, color: metaColor),
+                  ),
+                  if (isOutgoing) ...[
+                    const SizedBox(width: 4),
+                    _buildDeliveryStatusIcon(message),
+                  ],
+                ],
+              ),
+            ],
+          ),
         ),
       ),
     );
   }
 
   Widget _buildDeliveryStatusIcon(ChatMessage message) {
+    final colorScheme = Theme.of(context).colorScheme;
     final statuses = widget.groupMessageService.getMemberDeliveryStatuses(
       message.id,
     );
@@ -606,19 +637,29 @@ class _GroupChatPageState extends State<GroupChatPage> {
         statuses.isNotEmpty &&
         statuses.values.every((s) => s == ChatMessageStatus.delivered);
 
-    if (isFullyDelivered || message.status == ChatMessageStatus.delivered) {
-      return const Icon(Icons.done_all, size: 14, color: Colors.blue);
+    if (message.status == ChatMessageStatus.failed) {
+      return Icon(Icons.error_outline, size: 14, color: colorScheme.error);
     }
-    return const Icon(Icons.done, size: 14, color: Colors.grey);
+    if (isFullyDelivered || message.status == ChatMessageStatus.delivered) {
+      return Icon(Icons.done_all, size: 14, color: colorScheme.primary);
+    }
+    return Icon(
+      Icons.done,
+      size: 14,
+      color: colorScheme.onPrimaryContainer.withValues(alpha: 0.72),
+    );
   }
 
   Widget _buildInputBar() {
+    final theme = Theme.of(context);
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       decoration: BoxDecoration(
-        color: Theme.of(context).colorScheme.surface,
+        color: theme.colorScheme.surface,
         border: Border(
-          top: BorderSide(color: Theme.of(context).colorScheme.outlineVariant),
+          top: BorderSide(
+            color: theme.colorScheme.outlineVariant.withValues(alpha: 0.5),
+          ),
         ),
       ),
       child: SafeArea(
@@ -628,7 +669,7 @@ class _GroupChatPageState extends State<GroupChatPage> {
               IconButton(
                 icon: const Icon(Icons.location_on_outlined),
                 tooltip: 'Share Location',
-                color: Theme.of(context).colorScheme.primary,
+                color: theme.colorScheme.primary,
                 onPressed: () {
                   LocationSharingSheet.show(
                     context: context,
@@ -645,24 +686,49 @@ class _GroupChatPageState extends State<GroupChatPage> {
             Expanded(
               child: TextField(
                 controller: _textController,
+                maxLines: 4,
+                minLines: 1,
                 textCapitalization: TextCapitalization.sentences,
-                decoration: const InputDecoration(
+                decoration: InputDecoration(
                   hintText: 'Type a message...',
-                  border: InputBorder.none,
-                  contentPadding: EdgeInsets.symmetric(horizontal: 8),
+                  filled: true,
+                  fillColor: theme.colorScheme.surfaceContainerHighest,
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 10,
+                  ),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(24),
+                    borderSide: BorderSide.none,
+                  ),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(24),
+                    borderSide: BorderSide.none,
+                  ),
+                  focusedBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(24),
+                    borderSide: BorderSide(
+                      color: theme.colorScheme.primary,
+                      width: 1.5,
+                    ),
+                  ),
                 ),
                 onSubmitted: (_) => _sendMessage(),
               ),
             ),
-            IconButton(
+            const SizedBox(width: 8),
+            IconButton.filled(
+              tooltip: 'Send message',
               icon: _isSending
                   ? const SizedBox(
                       width: 20,
                       height: 20,
-                      child: CircularProgressIndicator(strokeWidth: 2),
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Colors.white,
+                      ),
                     )
-                  : const Icon(Icons.send),
-              color: Theme.of(context).colorScheme.primary,
+                  : const Icon(Icons.send, size: 20),
               onPressed: _isSending ? null : _sendMessage,
             ),
           ],

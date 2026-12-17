@@ -47,6 +47,7 @@ import 'domain/security/flood_rate_limiter.dart';
 import 'domain/security/peer_security_repository.dart';
 import 'features/home_page.dart';
 import 'features/onboarding/onboarding_page.dart';
+import 'features/settings/app_theme_controller.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -208,6 +209,9 @@ Future<void> main() async {
   final appLogService = AppLogService();
   await appLogService.initialize();
 
+  final themeController = AppThemeController();
+  await themeController.initialize();
+
   runApp(
     OfflinkApp(
       identityManager: identityManager,
@@ -229,6 +233,7 @@ Future<void> main() async {
       securityRepository: securityRepository,
       database: database,
       appLogService: appLogService,
+      themeController: themeController,
     ),
   );
 }
@@ -255,6 +260,7 @@ class OfflinkApp extends StatefulWidget {
     this.securityRepository,
     this.database,
     this.appLogService,
+    this.themeController,
   });
 
   final IdentityManager identityManager;
@@ -276,6 +282,7 @@ class OfflinkApp extends StatefulWidget {
   final PeerSecurityRepository? securityRepository;
   final OfflinkDatabase? database;
   final AppLogService? appLogService;
+  final AppThemeController? themeController;
 
   @override
   State<OfflinkApp> createState() => _OfflinkAppState();
@@ -283,12 +290,21 @@ class OfflinkApp extends StatefulWidget {
 
 class _OfflinkAppState extends State<OfflinkApp> {
   late bool _hasIdentity;
+  late final AppThemeController _themeController;
+  late final bool _ownsThemeController;
   final List<StreamSubscription<dynamic>> _logSubscriptions = [];
 
   @override
   void initState() {
     super.initState();
     _hasIdentity = widget.hasIdentity;
+    if (widget.themeController != null) {
+      _themeController = widget.themeController!;
+      _ownsThemeController = false;
+    } else {
+      _themeController = AppThemeController();
+      _ownsThemeController = true;
+    }
     _attachAppLogObservers();
   }
 
@@ -503,39 +519,93 @@ class _OfflinkAppState extends State<OfflinkApp> {
     if (secRepo is DriftPeerSecurityRepository) {
       secRepo.dispose();
     }
+    if (_ownsThemeController) {
+      _themeController.dispose();
+    }
     widget.database?.close();
     super.dispose();
   }
 
+  ThemeData _buildTheme(Brightness brightness) {
+    final colorScheme = ColorScheme.fromSeed(
+      seedColor: const Color(0xFF1D6CE0),
+      brightness: brightness,
+    );
+    return ThemeData(
+      colorScheme: colorScheme,
+      useMaterial3: true,
+      appBarTheme: AppBarTheme(
+        centerTitle: false,
+        elevation: 0,
+        scrolledUnderElevation: 1,
+        backgroundColor: colorScheme.surface,
+        foregroundColor: colorScheme.onSurface,
+      ),
+      cardTheme: CardThemeData(
+        elevation: 0,
+        margin: EdgeInsets.zero,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: BorderSide(
+            color: colorScheme.outlineVariant.withValues(alpha: 0.6),
+          ),
+        ),
+      ),
+      inputDecorationTheme: InputDecorationTheme(
+        filled: true,
+        fillColor: colorScheme.surfaceContainerHighest.withValues(alpha: 0.55),
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(12),
+          borderSide: BorderSide.none,
+        ),
+        enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(12),
+          borderSide: BorderSide(
+            color: colorScheme.outlineVariant.withValues(alpha: 0.6),
+          ),
+        ),
+        focusedBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(12),
+          borderSide: BorderSide(color: colorScheme.primary, width: 1.5),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'Offlink',
-      debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(seedColor: Colors.blue),
-        useMaterial3: true,
-      ),
-      home: _hasIdentity
-          ? HomePage(
-              bleConnection: widget.bleConnection,
-              packetTransport: widget.packetTransport,
-              meshRouter: widget.meshRouter,
-              discovery: widget.discovery,
-              powerCoordinator: widget.powerCoordinator,
-              lifecycleCoordinator: widget.lifecycleCoordinator,
-              connectionRecovery: widget.connectionRecovery,
-              identityManager: widget.identityManager,
-              messageService: widget.messageService,
-              messageRepository: widget.messageRepository,
-              conversationRepository: widget.conversationRepository,
-              groupMessageService: widget.groupMessageService,
-              groupRepository: widget.groupRepository,
-              locationService: widget.locationService,
-              securityRepository: widget.securityRepository,
-              appLogService: widget.appLogService,
-            )
-          : OnboardingPage(onContinue: _createIdentity),
+    return ValueListenableBuilder<ThemeMode>(
+      valueListenable: _themeController,
+      builder: (context, themeMode, _) {
+        return MaterialApp(
+          title: 'Offlink',
+          debugShowCheckedModeBanner: false,
+          theme: _buildTheme(Brightness.light),
+          darkTheme: _buildTheme(Brightness.dark),
+          themeMode: themeMode,
+          home: _hasIdentity
+              ? HomePage(
+                  bleConnection: widget.bleConnection,
+                  packetTransport: widget.packetTransport,
+                  meshRouter: widget.meshRouter,
+                  discovery: widget.discovery,
+                  powerCoordinator: widget.powerCoordinator,
+                  lifecycleCoordinator: widget.lifecycleCoordinator,
+                  connectionRecovery: widget.connectionRecovery,
+                  identityManager: widget.identityManager,
+                  messageService: widget.messageService,
+                  messageRepository: widget.messageRepository,
+                  conversationRepository: widget.conversationRepository,
+                  groupMessageService: widget.groupMessageService,
+                  groupRepository: widget.groupRepository,
+                  locationService: widget.locationService,
+                  securityRepository: widget.securityRepository,
+                  appLogService: widget.appLogService,
+                  themeController: _themeController,
+                )
+              : OnboardingPage(onContinue: _createIdentity),
+        );
+      },
     );
   }
 }

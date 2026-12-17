@@ -21,6 +21,7 @@ import '../domain/logging/app_log_entry.dart';
 import '../domain/logging/app_log_service.dart';
 import '../bluetooth/ble_packet_channel.dart';
 import '../domain/mesh/mesh_packet_router.dart';
+import '../domain/messaging/conversation.dart';
 import '../domain/messaging/conversation_repository.dart';
 import '../domain/messaging/direct_message_service.dart';
 import '../domain/messaging/message_repository.dart';
@@ -34,8 +35,11 @@ import '../domain/security/safety_fingerprint_generator.dart';
 import '../domain/security/trust_status.dart';
 import 'chat/chat_page.dart';
 import 'chat/group_chat_page.dart';
+import 'conversations/conversations_view.dart';
 import 'logs/app_logs_page.dart';
 import 'logs/chat_logs_page.dart';
+import 'settings/app_theme_controller.dart';
+import 'settings/settings_page.dart';
 
 class HomePage extends StatefulWidget {
   const HomePage({
@@ -56,6 +60,7 @@ class HomePage extends StatefulWidget {
     this.locationService,
     this.securityRepository,
     this.appLogService,
+    this.themeController,
   });
 
   final PhoneBleConnection bleConnection;
@@ -74,6 +79,7 @@ class HomePage extends StatefulWidget {
   final LocationService? locationService;
   final PeerSecurityRepository? securityRepository;
   final AppLogService? appLogService;
+  final AppThemeController? themeController;
 
   @override
   State<HomePage> createState() => _HomePageState();
@@ -95,8 +101,10 @@ class _HomePageState extends State<HomePage> {
   final List<BlePeer> _nearbyPeers = [];
   final Set<String> _connectingPeerIds = {};
   final Set<String> _connectedPeerIds = {};
+  final Set<String> _reconnectingPeerIds = {};
   final Set<String> _blockedPeerIds = {};
 
+  int _selectedTabIndex = 0;
   bool _isScanning = false;
   bool _isAdvertising = false;
   bool _isStartingBle = false;
@@ -265,6 +273,9 @@ class _HomePageState extends State<HomePage> {
         if (_connectingPeerIds.remove(id)) {
           changed = true;
         }
+        if (_reconnectingPeerIds.remove(id)) {
+          changed = true;
+        }
       }
     } else {
       for (final id in matchingIds) {
@@ -283,14 +294,32 @@ class _HomePageState extends State<HomePage> {
     if (!mounted || _isDisposed) {
       return;
     }
+    if (event.type == RecoveryEventType.scheduled ||
+        event.type == RecoveryEventType.attemptStarted ||
+        event.type == RecoveryEventType.failedAttempt) {
+      if (_reconnectingPeerIds.add(event.peerId)) {
+        setState(() {});
+      }
+      return;
+    }
+    if (event.type == RecoveryEventType.succeeded) {
+      if (_reconnectingPeerIds.remove(event.peerId)) {
+        setState(() {});
+      }
+      return;
+    }
     if (event.type == RecoveryEventType.maxAttemptsReached ||
         event.type == RecoveryEventType.cancelled) {
+      _reconnectingPeerIds.remove(event.peerId);
       if (widget.packetTransport.hasChannel(event.peerId)) {
+        setState(() {});
         return;
       }
       final removedConnected = _connectedPeerIds.remove(event.peerId);
       final removedConnecting = _connectingPeerIds.remove(event.peerId);
       if (removedConnected || removedConnecting) {
+        setState(() {});
+      } else {
         setState(() {});
       }
     }
@@ -639,6 +668,23 @@ class _HomePageState extends State<HomePage> {
       }
     }
 
+    widget.conversationRepository?.markConversationAsRead(
+      effectivePeer.nodeId ?? effectivePeer.peerId,
+    );
+
+    final initialConnected =
+        _connectedPeerIds.contains(peer.peerId) ||
+        (effectivePeer.nodeId != null &&
+            _connectedPeerIds.contains(effectivePeer.nodeId));
+    final connectionStream = widget.packetTransport.peerConnectionEvents
+        .where(
+          (event) =>
+              event.peerId == peer.peerId ||
+              (effectivePeer.nodeId != null &&
+                  event.peerId == effectivePeer.nodeId),
+        )
+        .map((event) => event.connected);
+
     Navigator.of(context).push(
       MaterialPageRoute(
         builder: (context) => ChatPage(
@@ -647,13 +693,63 @@ class _HomePageState extends State<HomePage> {
           messageRepository: widget.messageRepository,
           locationService: widget.locationService,
           securityRepository: widget.securityRepository,
-          isConnected:
-              _connectedPeerIds.contains(peer.peerId) ||
-              (effectivePeer.nodeId != null &&
-                  _connectedPeerIds.contains(effectivePeer.nodeId)),
+          isConnected: initialConnected,
+          connectionStateStream: connectionStream,
         ),
       ),
     );
+  }
+
+  Future<void> _openConversation(Conversation conv) async {
+    await widget.conversationRepository?.markConversationAsRead(conv.id);
+
+    if (conv.id.startsWith('group-')) {
+      final groupId = conv.id.substring('group-'.length);
+      final group = await widget.groupRepository?.getGroup(groupId);
+      if (group != null && mounted) {
+        _openGroupChat(group);
+      }
+      return;
+    }
+
+    String resolvedPeerId = conv.peerNodeId;
+    for (final p in _nearbyPeers) {
+      if (p.nodeId == conv.peerNodeId || p.peerId == conv.peerNodeId) {
+        resolvedPeerId = p.peerId;
+        break;
+      }
+    }
+    if (resolvedPeerId == conv.peerNodeId &&
+        widget.messageService is DirectMessageService) {
+      final bookPeerId = (widget.messageService as DirectMessageService)
+          .peerAddressBook
+          ?.getPeerId(conv.peerNodeId);
+      if (bookPeerId != null) {
+        resolvedPeerId = bookPeerId;
+      }
+    }
+
+    if (!mounted) return;
+    _openChat(
+      BlePeer(
+        peerId: resolvedPeerId,
+        displayName: conv.peerDisplayName,
+        nodeId: conv.peerNodeId,
+      ),
+    );
+  }
+
+  bool _isConversationPeerConnected(Conversation conv) {
+    if (_connectedPeerIds.contains(conv.peerNodeId)) {
+      return true;
+    }
+    for (final p in _nearbyPeers) {
+      if ((p.nodeId == conv.peerNodeId || p.peerId == conv.peerNodeId) &&
+          _connectedPeerIds.contains(p.peerId)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   void _openGroupChat(Group group) {
@@ -944,55 +1040,172 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('Offlink'),
-        actions: [
-          if (widget.securityRepository != null)
-            IconButton(
-              tooltip: 'Blocked Peers',
-              onPressed: _showBlockedPeersSheet,
-              icon: const Icon(Icons.block),
-            ),
-          IconButton(
-            tooltip: 'Refresh nearby users',
-            onPressed: _refreshNearbyPeers,
-            icon: const Icon(Icons.refresh),
-          ),
-        ],
-      ),
-      drawer: _buildNavigationDrawer(),
-      body: RefreshIndicator(
-        onRefresh: _refreshNearbyPeers,
-        child: ListView(
-          physics: const AlwaysScrollableScrollPhysics(),
-          padding: const EdgeInsets.all(16),
-          children: [
-            _buildBleStatusCard(),
-            if (widget.groupRepository != null &&
-                widget.groupMessageService != null) ...[
-              const SizedBox(height: 20),
-              _buildGroupsSection(),
-            ],
-            const SizedBox(height: 20),
-            _buildNearbySection(),
-          ],
+  int _totalUnreadCount(List<Conversation> conversations) {
+    var total = 0;
+    for (final c in conversations) {
+      total += c.unreadCount;
+    }
+    return total;
+  }
+
+  void _openSettings() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => SettingsPage(
+          themeController: widget.themeController,
+          identityManager: widget.identityManager,
+          appLogService: widget.appLogService,
+          securityRepository: widget.securityRepository,
+          messageRepository: widget.messageRepository,
+          conversationRepository: widget.conversationRepository,
+          groupRepository: widget.groupRepository,
+          onOpenBlockedPeers: widget.securityRepository != null
+              ? () {
+                  Navigator.of(context).pop();
+                  _showBlockedPeersSheet();
+                }
+              : null,
         ),
       ),
     );
   }
 
-  Widget _buildNavigationDrawer() {
+  @override
+  Widget build(BuildContext context) {
+    final unreadStream =
+        widget.conversationRepository?.watchAllConversations() ??
+        Stream.value(const <Conversation>[]);
+
+    final titleText = switch (_selectedTabIndex) {
+      1 => 'Chats',
+      2 => 'Groups',
+      _ => 'Offlink',
+    };
+
+    return StreamBuilder<List<Conversation>>(
+      stream: unreadStream,
+      builder: (context, convSnapshot) {
+        final unreadCount = _totalUnreadCount(convSnapshot.data ?? const []);
+
+        return Scaffold(
+          appBar: AppBar(
+            title: Text(titleText),
+            actions: [
+              if (widget.securityRepository != null)
+                IconButton(
+                  tooltip: 'Blocked Peers',
+                  onPressed: _showBlockedPeersSheet,
+                  icon: const Icon(Icons.block),
+                ),
+              if (_selectedTabIndex == 0)
+                IconButton(
+                  tooltip: 'Refresh nearby users',
+                  onPressed: _refreshNearbyPeers,
+                  icon: const Icon(Icons.refresh),
+                ),
+              if (_selectedTabIndex == 2 &&
+                  widget.groupRepository != null &&
+                  widget.groupMessageService != null)
+                IconButton(
+                  tooltip: 'New Group',
+                  onPressed: _promptCreateGroup,
+                  icon: const Icon(Icons.group_add_outlined),
+                ),
+            ],
+          ),
+          drawer: _buildNavigationDrawer(unreadCount: unreadCount),
+          body: IndexedStack(
+            index: _selectedTabIndex,
+            children: [
+              RefreshIndicator(
+                onRefresh: _refreshNearbyPeers,
+                child: ListView(
+                  physics: const AlwaysScrollableScrollPhysics(),
+                  padding: const EdgeInsets.all(16),
+                  children: [
+                    _buildBleStatusCard(),
+                    const SizedBox(height: 16),
+                    _buildNearbySection(),
+                  ],
+                ),
+              ),
+              ConversationsView(
+                conversationRepository: widget.conversationRepository,
+                connectedPeerIds: _connectedPeerIds,
+                isPeerConnected: _isConversationPeerConnected,
+                onOpenConversation: _openConversation,
+              ),
+              _buildGroupsTabBody(),
+            ],
+          ),
+          bottomNavigationBar: NavigationBar(
+            selectedIndex: _selectedTabIndex,
+            onDestinationSelected: (idx) {
+              setState(() => _selectedTabIndex = idx);
+            },
+            destinations: [
+              const NavigationDestination(
+                icon: Icon(Icons.bluetooth_searching_outlined),
+                selectedIcon: Icon(Icons.bluetooth_searching),
+                label: 'Nearby',
+              ),
+              NavigationDestination(
+                icon: Badge(
+                  isLabelVisible: unreadCount > 0,
+                  label: Text(unreadCount > 99 ? '99+' : '$unreadCount'),
+                  child: const Icon(Icons.chat_bubble_outline),
+                ),
+                selectedIcon: Badge(
+                  isLabelVisible: unreadCount > 0,
+                  label: Text(unreadCount > 99 ? '99+' : '$unreadCount'),
+                  child: const Icon(Icons.chat_bubble),
+                ),
+                label: 'Chats',
+              ),
+              const NavigationDestination(
+                icon: Icon(Icons.groups_outlined),
+                selectedIcon: Icon(Icons.groups),
+                label: 'Groups',
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildGroupsTabBody() {
+    if (widget.groupRepository == null || widget.groupMessageService == null) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Text(
+            'Group messaging is unavailable.',
+            style: TextStyle(
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+            ),
+          ),
+        ),
+      );
+    }
+
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [_buildGroupsSection()],
+    );
+  }
+
+  Widget _buildNavigationDrawer({int unreadCount = 0}) {
     final identity = widget.identityManager?.currentIdentity;
+    final theme = Theme.of(context);
+
     return Drawer(
       child: ListView(
         padding: EdgeInsets.zero,
         children: [
           DrawerHeader(
             decoration: BoxDecoration(
-              color: Theme.of(context).colorScheme.primaryContainer,
+              color: theme.colorScheme.primaryContainer,
             ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -1000,25 +1213,54 @@ class _HomePageState extends State<HomePage> {
               children: [
                 Text(
                   'Offlink',
-                  style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+                  style: theme.textTheme.headlineSmall?.copyWith(
                     fontWeight: FontWeight.bold,
+                    color: theme.colorScheme.onPrimaryContainer,
                   ),
                 ),
                 if (identity != null) ...[
                   const SizedBox(height: 4),
                   Text(
                     identity.username,
-                    style: Theme.of(context).textTheme.bodyMedium,
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      color: theme.colorScheme.onPrimaryContainer,
+                    ),
                   ),
                 ],
               ],
             ),
           ),
           ListTile(
-            leading: const Icon(Icons.home_outlined),
-            title: const Text('Nearby & Chats'),
-            onTap: () => Navigator.of(context).pop(),
+            leading: const Icon(Icons.bluetooth_searching_outlined),
+            title: const Text('Nearby'),
+            selected: _selectedTabIndex == 0,
+            onTap: () {
+              Navigator.of(context).pop();
+              setState(() => _selectedTabIndex = 0);
+            },
           ),
+          ListTile(
+            leading: const Icon(Icons.chat_bubble_outline),
+            title: const Text('Chats'),
+            selected: _selectedTabIndex == 1,
+            trailing: unreadCount > 0
+                ? Badge(label: Text('$unreadCount'))
+                : null,
+            onTap: () {
+              Navigator.of(context).pop();
+              setState(() => _selectedTabIndex = 1);
+            },
+          ),
+          ListTile(
+            leading: const Icon(Icons.groups_outlined),
+            title: const Text('Groups'),
+            selected: _selectedTabIndex == 2,
+            onTap: () {
+              Navigator.of(context).pop();
+              setState(() => _selectedTabIndex = 2);
+            },
+          ),
+          const Divider(),
           ListTile(
             leading: const Icon(Icons.forum_outlined),
             title: const Text('Chat Logs'),
@@ -1049,39 +1291,115 @@ class _HomePageState extends State<HomePage> {
               );
             },
           ),
+          ListTile(
+            leading: const Icon(Icons.settings_outlined),
+            title: const Text('Settings'),
+            onTap: () {
+              Navigator.of(context).pop();
+              _openSettings();
+            },
+          ),
         ],
       ),
     );
   }
 
   Widget _buildBleStatusCard() {
+    final theme = Theme.of(context);
+    final connectedCount = _connectedPeerIds.length;
+
     return Card(
       child: Padding(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.all(14),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text(
-              'Offlink BLE',
-              style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+            Row(
+              children: [
+                Icon(
+                  Icons.bluetooth,
+                  size: 20,
+                  color: theme.colorScheme.primary,
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  'Bluetooth Mesh',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const Spacer(),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 4,
+                  ),
+                  decoration: BoxDecoration(
+                    color: connectedCount > 0
+                        ? Colors.green.withValues(alpha: 0.14)
+                        : theme.colorScheme.surfaceContainerHighest,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Text(
+                    '$connectedCount connected',
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      fontWeight: FontWeight.w600,
+                      color: connectedCount > 0
+                          ? Colors.green.shade700
+                          : theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+              ],
             ),
-            const SizedBox(height: 16),
-            _buildStatusRow(
-              icon: Icons.bluetooth_searching,
-              label: 'Scanning',
-              enabled: _isScanning,
-            ),
-            const SizedBox(height: 10),
-            _buildStatusRow(
-              icon: Icons.bluetooth_connected,
-              label: 'Advertising',
-              enabled: _isAdvertising,
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 10,
+              runSpacing: 8,
+              children: [
+                _buildStatusPill(
+                  icon: Icons.bluetooth_searching,
+                  label: 'Scanning',
+                  enabled: _isScanning,
+                ),
+                _buildStatusPill(
+                  icon: Icons.bluetooth_connected,
+                  label: 'Advertising',
+                  enabled: _isAdvertising,
+                ),
+              ],
             ),
             if (_errorMessage != null) ...[
-              const SizedBox(height: 16),
-              Text(
-                _errorMessage!,
-                style: TextStyle(color: Theme.of(context).colorScheme.error),
+              const SizedBox(height: 12),
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: theme.colorScheme.errorContainer,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.error_outline,
+                      size: 18,
+                      color: theme.colorScheme.onErrorContainer,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        _errorMessage!,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: theme.colorScheme.onErrorContainer,
+                        ),
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: _startBle,
+                      child: const Text('Retry'),
+                    ),
+                  ],
+                ),
               ),
             ],
           ],
@@ -1090,28 +1408,47 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  Widget _buildStatusRow({
+  Widget _buildStatusPill({
     required IconData icon,
     required String label,
     required bool enabled,
   }) {
-    return Row(
-      children: [
-        Icon(
-          icon,
-          size: 22,
-          color: enabled
-              ? Theme.of(context).colorScheme.primary
-              : Theme.of(context).colorScheme.outline,
-        ),
-        const SizedBox(width: 12),
-        Expanded(child: Text(label, style: const TextStyle(fontSize: 16))),
-        Icon(
-          enabled ? Icons.check_circle : Icons.cancel,
-          size: 20,
-          color: enabled ? Colors.green : Theme.of(context).colorScheme.outline,
-        ),
-      ],
+    final theme = Theme.of(context);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: enabled
+            ? theme.colorScheme.primaryContainer.withValues(alpha: 0.65)
+            : theme.colorScheme.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            icon,
+            size: 16,
+            color: enabled
+                ? theme.colorScheme.primary
+                : theme.colorScheme.outline,
+          ),
+          const SizedBox(width: 6),
+          Text(
+            label,
+            style: theme.textTheme.labelMedium?.copyWith(
+              color: enabled
+                  ? theme.colorScheme.onPrimaryContainer
+                  : theme.colorScheme.onSurfaceVariant,
+            ),
+          ),
+          const SizedBox(width: 6),
+          Icon(
+            enabled ? Icons.check_circle : Icons.pause_circle_outline,
+            size: 14,
+            color: enabled ? Colors.green : theme.colorScheme.outline,
+          ),
+        ],
+      ),
     );
   }
 
@@ -1172,13 +1509,16 @@ class _HomePageState extends State<HomePage> {
               )
             else
               ...groups.map((group) {
-                return Card(
-                  child: ListTile(
-                    leading: const CircleAvatar(child: Icon(Icons.groups)),
-                    title: Text(group.name),
-                    subtitle: Text('ID: ${group.id}'),
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: () => _openGroupChat(group),
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Card(
+                    child: ListTile(
+                      leading: const CircleAvatar(child: Icon(Icons.groups)),
+                      title: Text(group.name),
+                      subtitle: Text('ID: ${group.id}'),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: () => _openGroupChat(group),
+                    ),
                   ),
                 );
               }),
@@ -1196,9 +1536,21 @@ class _HomePageState extends State<HomePage> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(
-          'Nearby Offlink Users',
-          style: Theme.of(context).textTheme.titleLarge,
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text(
+              'Nearby Offlink Users',
+              style: Theme.of(context).textTheme.titleLarge,
+            ),
+            if (visiblePeers.isNotEmpty)
+              Text(
+                '${visiblePeers.length} found',
+                style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+              ),
+          ],
         ),
         const SizedBox(height: 12),
         if (visiblePeers.isEmpty)
@@ -1229,7 +1581,9 @@ class _HomePageState extends State<HomePage> {
             Text(
               'Keep Bluetooth enabled and bring another Offlink device nearby.',
               textAlign: TextAlign.center,
-              style: TextStyle(color: Theme.of(context).colorScheme.outline),
+              style: TextStyle(
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
             ),
           ],
         ),
@@ -1238,8 +1592,10 @@ class _HomePageState extends State<HomePage> {
   }
 
   Widget _buildPeerTile(BlePeer peer) {
+    final theme = Theme.of(context);
     final isConnecting = _connectingPeerIds.contains(peer.peerId);
     final isConnected = _connectedPeerIds.contains(peer.peerId);
+    final isReconnecting = _reconnectingPeerIds.contains(peer.peerId);
 
     final String titleText = peer.displayName.isNotEmpty
         ? peer.displayName
@@ -1252,6 +1608,8 @@ class _HomePageState extends State<HomePage> {
       } else {
         subtitleText = 'Connected';
       }
+    } else if (isReconnecting) {
+      subtitleText = 'Reconnecting...';
     } else {
       final signalText = peer.signalStrength != null
           ? 'Signal: ${peer.signalStrength} dBm'
@@ -1267,47 +1625,100 @@ class _HomePageState extends State<HomePage> {
       }
     }
 
-    return Card(
-      child: ListTile(
-        onTap: isConnected && widget.messageService != null
-            ? () => _openChat(peer)
-            : null,
-        leading: CircleAvatar(
-          child: Icon(isConnected ? Icons.bluetooth_connected : Icons.person),
-        ),
-        title: Text(titleText),
-        subtitle: Text(subtitleText),
-        trailing: isConnecting
-            ? const SizedBox(
-                width: 24,
-                height: 24,
-                child: CircularProgressIndicator(strokeWidth: 2),
-              )
-            : isConnected
-            ? Wrap(
-                spacing: 8,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  if (widget.messageService != null)
-                    FilledButton.icon(
-                      onPressed: () => _openChat(peer),
-                      icon: const Icon(Icons.chat, size: 16),
-                      label: const Text('Chat'),
-                    ),
-                  FilledButton.tonal(
-                    onPressed: () => _sendTestPacket(peer),
-                    child: const Text('Send Ping'),
-                  ),
-                  TextButton(
-                    onPressed: () => _disconnectFromPeer(peer),
-                    child: const Text('Disconnect'),
-                  ),
-                ],
-              )
-            : FilledButton(
-                onPressed: () => _connectToPeer(peer),
-                child: const Text('Connect'),
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Card(
+        child: ListTile(
+          minVerticalPadding: 10,
+          onTap: isConnected && widget.messageService != null
+              ? () => _openChat(peer)
+              : null,
+          leading: Stack(
+            clipBehavior: Clip.none,
+            children: [
+              CircleAvatar(
+                backgroundColor: isConnected
+                    ? theme.colorScheme.primaryContainer
+                    : theme.colorScheme.surfaceContainerHighest,
+                child: Icon(
+                  isConnected ? Icons.bluetooth_connected : Icons.person,
+                  color: isConnected
+                      ? theme.colorScheme.onPrimaryContainer
+                      : theme.colorScheme.onSurfaceVariant,
+                ),
               ),
+              if (isConnected || isReconnecting)
+                Positioned(
+                  right: -1,
+                  bottom: -1,
+                  child: Container(
+                    width: 12,
+                    height: 12,
+                    decoration: BoxDecoration(
+                      color: isConnected ? Colors.green : Colors.orange,
+                      shape: BoxShape.circle,
+                      border: Border.all(
+                        color: theme.colorScheme.surface,
+                        width: 2,
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          title: Text(
+            titleText,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontWeight: FontWeight.w600),
+          ),
+          subtitle: Text(
+            subtitleText,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+          trailing: isConnecting
+              ? const SizedBox(
+                  width: 24,
+                  height: 24,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : isConnected
+              ? Wrap(
+                  spacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    if (widget.messageService != null)
+                      FilledButton.icon(
+                        onPressed: () => _openChat(peer),
+                        icon: const Icon(Icons.chat_outlined, size: 16),
+                        label: const Text('Chat'),
+                      ),
+                    OutlinedButton(
+                      onPressed: () => _disconnectFromPeer(peer),
+                      child: const Text('Disconnect'),
+                    ),
+                    PopupMenuButton<String>(
+                      tooltip: 'More peer actions',
+                      onSelected: (value) {
+                        if (value == 'ping') {
+                          _sendTestPacket(peer);
+                        }
+                      },
+                      itemBuilder: (_) => const [
+                        PopupMenuItem<String>(
+                          value: 'ping',
+                          child: Text('Send Ping'),
+                        ),
+                      ],
+                    ),
+                  ],
+                )
+              : FilledButton(
+                  onPressed: () => _connectToPeer(peer),
+                  child: const Text('Connect'),
+                ),
+        ),
       ),
     );
   }

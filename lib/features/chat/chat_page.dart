@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../bluetooth/ble_models.dart';
 import '../../domain/location/live_location_session.dart';
@@ -25,6 +26,7 @@ class ChatPage extends StatefulWidget {
     this.locationService,
     this.securityRepository,
     this.isConnected = true,
+    this.connectionStateStream,
   });
 
   final BlePeer peer;
@@ -33,6 +35,7 @@ class ChatPage extends StatefulWidget {
   final LocationService? locationService;
   final PeerSecurityRepository? securityRepository;
   final bool isConnected;
+  final Stream<bool>? connectionStateStream;
 
   @override
   State<ChatPage> createState() => _ChatPageState();
@@ -46,8 +49,10 @@ class _ChatPageState extends State<ChatPage> {
   StreamSubscription<ChatMessage>? _messageSubscription;
   StreamSubscription<ChatMessage>? _locationSubscription;
   StreamSubscription<List<LiveLocationSession>>? _activeSessionsSubscription;
+  StreamSubscription<bool>? _connectionSubscription;
   bool _isSending = false;
   bool _isPeerBlocked = false;
+  late bool _isConnected;
   PeerTrust? _peerTrust;
 
   PeerSecurityRepository? get _effectiveSecurityRepository {
@@ -93,6 +98,12 @@ class _ChatPageState extends State<ChatPage> {
   @override
   void initState() {
     super.initState();
+    _isConnected = widget.isConnected;
+
+    _connectionSubscription = widget.connectionStateStream?.listen((connected) {
+      if (!mounted) return;
+      setState(() => _isConnected = connected);
+    });
 
     _messageSubscription = widget.messageService.incomingMessages.listen(
       _handleIncomingMessage,
@@ -360,6 +371,7 @@ class _ChatPageState extends State<ChatPage> {
 
   @override
   void dispose() {
+    _connectionSubscription?.cancel();
     _messageSubscription?.cancel();
     _locationSubscription?.cancel();
     _activeSessionsSubscription?.cancel();
@@ -405,11 +417,11 @@ class _ChatPageState extends State<ChatPage> {
                 Icon(
                   Icons.circle,
                   size: 10,
-                  color: widget.isConnected ? Colors.green : Colors.grey,
+                  color: _isConnected ? Colors.green : Colors.grey,
                 ),
                 const SizedBox(width: 6),
                 Text(
-                  widget.isConnected ? 'Connected' : 'Offline',
+                  _isConnected ? 'Connected' : 'Offline',
                   style: TextStyle(
                     fontSize: 12,
                     color: theme.colorScheme.onSurfaceVariant,
@@ -485,16 +497,20 @@ class _ChatPageState extends State<ChatPage> {
                   horizontal: 16,
                   vertical: 10,
                 ),
-                color: Colors.red.withAlpha(40),
+                color: theme.colorScheme.errorContainer,
                 child: Row(
                   children: [
-                    const Icon(Icons.block, color: Colors.red, size: 20),
+                    Icon(
+                      Icons.block,
+                      color: theme.colorScheme.onErrorContainer,
+                      size: 20,
+                    ),
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
                         'You have blocked this peer. Incoming and outgoing packets are disabled.',
                         style: TextStyle(
-                          color: Colors.red.shade900,
+                          color: theme.colorScheme.onErrorContainer,
                           fontSize: 12,
                           fontWeight: FontWeight.bold,
                         ),
@@ -510,12 +526,12 @@ class _ChatPageState extends State<ChatPage> {
                   horizontal: 16,
                   vertical: 10,
                 ),
-                color: Colors.amber.withAlpha(60),
+                color: theme.colorScheme.tertiaryContainer,
                 child: Row(
                   children: [
-                    const Icon(
+                    Icon(
                       Icons.warning_amber_rounded,
-                      color: Colors.amber,
+                      color: theme.colorScheme.onTertiaryContainer,
                       size: 20,
                     ),
                     const SizedBox(width: 8),
@@ -523,7 +539,7 @@ class _ChatPageState extends State<ChatPage> {
                       child: Text(
                         'Security Alert: Peer identity key has changed! Verify fingerprint before communicating.',
                         style: TextStyle(
-                          color: Colors.brown.shade900,
+                          color: theme.colorScheme.onTertiaryContainer,
                           fontSize: 12,
                           fontWeight: FontWeight.bold,
                         ),
@@ -635,6 +651,26 @@ class _ChatPageState extends State<ChatPage> {
     );
   }
 
+  Future<void> _copyMessageText(String content) async {
+    await Clipboard.setData(ClipboardData(text: content));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Message copied'),
+        duration: Duration(seconds: 2),
+      ),
+    );
+  }
+
+  IconData _statusIconFor(ChatMessageStatus status) {
+    return switch (status) {
+      ChatMessageStatus.sending => Icons.access_time,
+      ChatMessageStatus.sent => Icons.done,
+      ChatMessageStatus.delivered => Icons.done_all,
+      ChatMessageStatus.failed => Icons.error_outline,
+    };
+  }
+
   Widget _buildMessageBubble(ChatMessage message) {
     if (LocationPayload.isLocationMessage(message.content)) {
       try {
@@ -645,71 +681,71 @@ class _ChatPageState extends State<ChatPage> {
 
     final theme = Theme.of(context);
     final isOutgoing = message.isOutgoing;
+    final metaColor =
+        (isOutgoing
+                ? theme.colorScheme.onPrimaryContainer
+                : theme.colorScheme.onSurfaceVariant)
+            .withValues(alpha: 0.72);
 
     return Align(
       alignment: isOutgoing ? Alignment.centerRight : Alignment.centerLeft,
-      child: Container(
-        margin: const EdgeInsets.symmetric(vertical: 4),
-        constraints: BoxConstraints(
-          maxWidth: MediaQuery.of(context).size.width * 0.75,
-        ),
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-        decoration: BoxDecoration(
-          color: isOutgoing
-              ? theme.colorScheme.primaryContainer
-              : theme.colorScheme.surfaceContainerHighest,
-          borderRadius: BorderRadius.only(
-            topLeft: const Radius.circular(16),
-            topRight: const Radius.circular(16),
-            bottomLeft: Radius.circular(isOutgoing ? 16 : 4),
-            bottomRight: Radius.circular(isOutgoing ? 4 : 16),
+      child: GestureDetector(
+        onLongPress: () => _copyMessageText(message.content),
+        child: Container(
+          margin: const EdgeInsets.symmetric(vertical: 4),
+          constraints: BoxConstraints(
+            maxWidth: MediaQuery.of(context).size.width * 0.76,
           ),
-        ),
-        child: Column(
-          crossAxisAlignment: isOutgoing
-              ? CrossAxisAlignment.end
-              : CrossAxisAlignment.start,
-          children: [
-            Text(
-              message.content,
-              style: TextStyle(
-                fontSize: 15,
-                color: isOutgoing
-                    ? theme.colorScheme.onPrimaryContainer
-                    : theme.colorScheme.onSurface,
-              ),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          decoration: BoxDecoration(
+            color: isOutgoing
+                ? theme.colorScheme.primaryContainer
+                : theme.colorScheme.surfaceContainerHighest,
+            borderRadius: BorderRadius.only(
+              topLeft: const Radius.circular(16),
+              topRight: const Radius.circular(16),
+              bottomLeft: Radius.circular(isOutgoing ? 16 : 4),
+              bottomRight: Radius.circular(isOutgoing ? 4 : 16),
             ),
-            const SizedBox(height: 4),
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  _formatTime(message.timestamp),
-                  style: TextStyle(
-                    fontSize: 11,
-                    color:
-                        (isOutgoing
-                                ? theme.colorScheme.onPrimaryContainer
-                                : theme.colorScheme.onSurfaceVariant)
-                            .withValues(alpha: 0.7),
-                  ),
+          ),
+          child: Column(
+            crossAxisAlignment: isOutgoing
+                ? CrossAxisAlignment.end
+                : CrossAxisAlignment.start,
+            children: [
+              SelectableText(
+                message.content,
+                style: TextStyle(
+                  fontSize: 15,
+                  color: isOutgoing
+                      ? theme.colorScheme.onPrimaryContainer
+                      : theme.colorScheme.onSurface,
                 ),
-                if (isOutgoing) ...[
-                  const SizedBox(width: 4),
-                  Icon(
-                    message.status == ChatMessageStatus.sent ||
-                            message.status == ChatMessageStatus.delivered
-                        ? Icons.check
-                        : Icons.access_time,
-                    size: 13,
-                    color: theme.colorScheme.onPrimaryContainer.withValues(
-                      alpha: 0.7,
-                    ),
+              ),
+              const SizedBox(height: 4),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    _formatTime(message.timestamp),
+                    style: TextStyle(fontSize: 11, color: metaColor),
                   ),
+                  if (isOutgoing) ...[
+                    const SizedBox(width: 4),
+                    Icon(
+                      _statusIconFor(message.status),
+                      size: 14,
+                      color: message.status == ChatMessageStatus.failed
+                          ? theme.colorScheme.error
+                          : (message.status == ChatMessageStatus.delivered
+                                ? theme.colorScheme.primary
+                                : metaColor),
+                    ),
+                  ],
                 ],
-              ],
-            ),
-          ],
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -753,6 +789,8 @@ class _ChatPageState extends State<ChatPage> {
             child: TextField(
               controller: _textController,
               enabled: !_isPeerBlocked,
+              maxLines: 4,
+              minLines: 1,
               textCapitalization: TextCapitalization.sentences,
               decoration: InputDecoration(
                 hintText: _isPeerBlocked
@@ -767,6 +805,17 @@ class _ChatPageState extends State<ChatPage> {
                 border: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(24),
                   borderSide: BorderSide.none,
+                ),
+                enabledBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(24),
+                  borderSide: BorderSide.none,
+                ),
+                focusedBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(24),
+                  borderSide: BorderSide(
+                    color: theme.colorScheme.primary,
+                    width: 1.5,
+                  ),
                 ),
               ),
               onSubmitted: (_) => _sendMessage(),
