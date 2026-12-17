@@ -166,6 +166,16 @@ class MockMessageRepository implements MessageRepository {
   Future<int> pruneExpiredMessages({
     Duration maxAge = const Duration(hours: 24),
   }) async => 0;
+
+  @override
+  Future<List<ChatMessage>> getAllMessages({
+    int limit = 200,
+    int offset = 0,
+  }) async => List.from(messages);
+
+  @override
+  Stream<List<ChatMessage>> watchAllMessages({int limit = 200}) =>
+      Stream.value(List.from(messages));
 }
 
 class _TestPacketTransport implements PacketTransport {

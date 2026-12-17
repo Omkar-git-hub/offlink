@@ -17,6 +17,8 @@ import '../domain/group/group_repository.dart';
 import '../domain/identity/identity_manager.dart';
 import '../domain/lifecycle/app_lifecycle_coordinator.dart';
 import '../domain/lifecycle/connection_recovery_coordinator.dart';
+import '../domain/logging/app_log_entry.dart';
+import '../domain/logging/app_log_service.dart';
 import '../bluetooth/ble_packet_channel.dart';
 import '../domain/mesh/mesh_packet_router.dart';
 import '../domain/messaging/conversation_repository.dart';
@@ -32,6 +34,8 @@ import '../domain/security/safety_fingerprint_generator.dart';
 import '../domain/security/trust_status.dart';
 import 'chat/chat_page.dart';
 import 'chat/group_chat_page.dart';
+import 'logs/app_logs_page.dart';
+import 'logs/chat_logs_page.dart';
 
 class HomePage extends StatefulWidget {
   const HomePage({
@@ -51,6 +55,7 @@ class HomePage extends StatefulWidget {
     this.groupRepository,
     this.locationService,
     this.securityRepository,
+    this.appLogService,
   });
 
   final PhoneBleConnection bleConnection;
@@ -68,6 +73,7 @@ class HomePage extends StatefulWidget {
   final GroupRepository? groupRepository;
   final LocationService? locationService;
   final PeerSecurityRepository? securityRepository;
+  final AppLogService? appLogService;
 
   @override
   State<HomePage> createState() => _HomePageState();
@@ -81,7 +87,6 @@ class _HomePageState extends State<HomePage> {
   StreamSubscription<({String peerId, bool connected})>?
   _transportConnectionSubscription;
   StreamSubscription<RecoveryEvent>? _recoverySubscription;
-  StreamSubscription<dynamic>? _incomingPacketSubscription;
   StreamSubscription<List<BlockedPeer>>? _blockedPeersSubscription;
   StreamSubscription<({String peerId, String username})>?
   _peerIdentitySubscription;
@@ -91,8 +96,6 @@ class _HomePageState extends State<HomePage> {
   final Set<String> _connectingPeerIds = {};
   final Set<String> _connectedPeerIds = {};
   final Set<String> _blockedPeerIds = {};
-
-  OfflinkPacket? _lastReceivedPacket;
 
   bool _isScanning = false;
   bool _isAdvertising = false;
@@ -163,33 +166,6 @@ class _HomePageState extends State<HomePage> {
       setState(() {});
     });
 
-    final packetStream = widget.meshRouter != null
-        ? widget.meshRouter!.incomingPackets
-        : widget.packetTransport.incomingPackets;
-
-    _incomingPacketSubscription = packetStream.listen((packet) {
-      debugPrint(
-        '[Offlink Packet] Received: ${packet.messageId} from ${packet.senderNodeId}',
-      );
-
-      if (!mounted || _isDisposed) {
-        return;
-      }
-
-      setState(() {
-        _lastReceivedPacket = packet;
-      });
-
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            'Received packet from ${packet.senderNodeId.length > 8 ? packet.senderNodeId.substring(0, 8) : packet.senderNodeId}: "${packet.payload}"',
-          ),
-          duration: const Duration(seconds: 4),
-        ),
-      );
-    });
-
     _startBle();
   }
 
@@ -219,6 +195,12 @@ class _HomePageState extends State<HomePage> {
         });
       }
     } catch (error) {
+      widget.appLogService?.error(
+        AppLogCategory.ble,
+        'ble_advertising_failed',
+        'Unable to start BLE advertising',
+        metadata: {'error': error.toString()},
+      );
       if (mounted) {
         setState(() {
           _isAdvertising = false;
@@ -240,6 +222,12 @@ class _HomePageState extends State<HomePage> {
         });
       }
     } catch (error) {
+      widget.appLogService?.error(
+        AppLogCategory.ble,
+        'ble_scanning_failed',
+        'Unable to start BLE scanning',
+        metadata: {'error': error.toString()},
+      );
       if (mounted) {
         setState(() {
           _isScanning = false;
@@ -588,6 +576,12 @@ class _HomePageState extends State<HomePage> {
       });
 
       debugPrint('[Offlink BLE] Connection failed for ${peer.peerId}: $error');
+      widget.appLogService?.error(
+        AppLogCategory.ble,
+        'ble_connect_failed',
+        'Connection failed for peer ${peer.peerId}',
+        metadata: {'peerId': peer.peerId, 'error': error.toString()},
+      );
     }
   }
 
@@ -622,6 +616,12 @@ class _HomePageState extends State<HomePage> {
       setState(() {
         _errorMessage = 'Unable to disconnect from ${peer.displayName}: $error';
       });
+      widget.appLogService?.error(
+        AppLogCategory.ble,
+        'ble_disconnect_failed',
+        'Disconnect failed for peer ${peer.peerId}',
+        metadata: {'peerId': peer.peerId, 'error': error.toString()},
+      );
     }
   }
 
@@ -815,54 +815,6 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  Future<void> _replyToLastPacket() async {
-    final lastPacket = _lastReceivedPacket;
-    if (lastPacket == null) {
-      return;
-    }
-
-    final identity = widget.identityManager?.currentIdentity;
-    final senderNodeId = identity?.nodeId ?? 'node-local';
-    final username = identity?.username ?? 'Offlink User';
-
-    final replyPacket = OfflinkPacket(
-      messageId: 'pong-${DateTime.now().millisecondsSinceEpoch}',
-      senderNodeId: senderNodeId,
-      recipientNodeId: lastPacket.senderNodeId,
-      messageType: OfflinkMessageType.text,
-      timestamp: DateTime.now().toUtc(),
-      ttl: 3,
-      payload: 'Pong reply from $username',
-    );
-
-    try {
-      final transport = widget.meshRouter ?? widget.packetTransport;
-      await transport.sendPacket(
-        peerId: lastPacket.senderNodeId,
-        packet: replyPacket,
-      );
-
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              'Reply sent to ${lastPacket.senderNodeId.length > 8 ? lastPacket.senderNodeId.substring(0, 8) : lastPacket.senderNodeId}',
-            ),
-          ),
-        );
-      }
-    } catch (error) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Failed to send reply: $error'),
-            backgroundColor: Theme.of(context).colorScheme.error,
-          ),
-        );
-      }
-    }
-  }
-
   Future<void> _refreshNearbyPeers() async {
     if (_isDisposed) {
       return;
@@ -888,7 +840,6 @@ class _HomePageState extends State<HomePage> {
     _connectionSubscription?.cancel();
     _transportConnectionSubscription?.cancel();
     _recoverySubscription?.cancel();
-    _incomingPacketSubscription?.cancel();
     _blockedPeersSubscription?.cancel();
     _peerIdentitySubscription?.cancel();
     _connectionRequestSubscription?.cancel();
@@ -1012,6 +963,7 @@ class _HomePageState extends State<HomePage> {
           ),
         ],
       ),
+      drawer: _buildNavigationDrawer(),
       body: RefreshIndicator(
         onRefresh: _refreshNearbyPeers,
         child: ListView(
@@ -1019,10 +971,6 @@ class _HomePageState extends State<HomePage> {
           padding: const EdgeInsets.all(16),
           children: [
             _buildBleStatusCard(),
-            if (_lastReceivedPacket != null) ...[
-              const SizedBox(height: 16),
-              _buildLastReceivedPacketCard(),
-            ],
             if (widget.groupRepository != null &&
                 widget.groupMessageService != null) ...[
               const SizedBox(height: 20),
@@ -1032,6 +980,76 @@ class _HomePageState extends State<HomePage> {
             _buildNearbySection(),
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _buildNavigationDrawer() {
+    final identity = widget.identityManager?.currentIdentity;
+    return Drawer(
+      child: ListView(
+        padding: EdgeInsets.zero,
+        children: [
+          DrawerHeader(
+            decoration: BoxDecoration(
+              color: Theme.of(context).colorScheme.primaryContainer,
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                Text(
+                  'Offlink',
+                  style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                if (identity != null) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    identity.username,
+                    style: Theme.of(context).textTheme.bodyMedium,
+                  ),
+                ],
+              ],
+            ),
+          ),
+          ListTile(
+            leading: const Icon(Icons.home_outlined),
+            title: const Text('Nearby & Chats'),
+            onTap: () => Navigator.of(context).pop(),
+          ),
+          ListTile(
+            leading: const Icon(Icons.forum_outlined),
+            title: const Text('Chat Logs'),
+            onTap: () {
+              Navigator.of(context).pop();
+              Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => ChatLogsPage(
+                    messageRepository: widget.messageRepository,
+                    conversationRepository: widget.conversationRepository,
+                    groupRepository: widget.groupRepository,
+                    identityManager: widget.identityManager,
+                  ),
+                ),
+              );
+            },
+          ),
+          ListTile(
+            leading: const Icon(Icons.terminal_outlined),
+            title: const Text('App Logs'),
+            onTap: () {
+              Navigator.of(context).pop();
+              Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) =>
+                      AppLogsPage(appLogService: widget.appLogService),
+                ),
+              );
+            },
+          ),
+        ],
       ),
     );
   }
@@ -1066,70 +1084,6 @@ class _HomePageState extends State<HomePage> {
                 style: TextStyle(color: Theme.of(context).colorScheme.error),
               ),
             ],
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildLastReceivedPacketCard() {
-    final packet = _lastReceivedPacket!;
-    final senderLabel = packet.senderNodeId.length > 12
-        ? '${packet.senderNodeId.substring(0, 12)}...'
-        : packet.senderNodeId;
-
-    return Card(
-      color: Theme.of(context).colorScheme.surfaceContainerHighest,
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Icon(
-                  Icons.mark_email_read,
-                  color: Theme.of(context).colorScheme.primary,
-                ),
-                const SizedBox(width: 8),
-                const Text(
-                  'Last Received Packet',
-                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            Text('From: $senderLabel'),
-            Text('Type: ${packet.messageType.value} (TTL: ${packet.ttl})'),
-            const SizedBox(height: 4),
-            Text(
-              'Payload: "${packet.payload}"',
-              style: const TextStyle(fontStyle: FontStyle.italic),
-            ),
-            const SizedBox(height: 12),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: [
-                if (widget.messageService != null) ...[
-                  OutlinedButton.icon(
-                    onPressed: () => _openChat(
-                      BlePeer(
-                        peerId: packet.senderNodeId,
-                        displayName: 'Sender $senderLabel',
-                      ),
-                    ),
-                    icon: const Icon(Icons.chat, size: 18),
-                    label: const Text('Open Chat'),
-                  ),
-                  const SizedBox(width: 8),
-                ],
-                FilledButton.tonalIcon(
-                  onPressed: _replyToLastPacket,
-                  icon: const Icon(Icons.reply, size: 18),
-                  label: const Text('Reply with Pong'),
-                ),
-              ],
-            ),
           ],
         ),
       ),

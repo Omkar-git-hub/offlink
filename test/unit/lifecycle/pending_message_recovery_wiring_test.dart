@@ -117,6 +117,16 @@ class _InMemoryMessageRepository implements MessageRepository {
   Future<int> pruneExpiredMessages({
     Duration maxAge = const Duration(hours: 24),
   }) async => 0;
+
+  @override
+  Future<List<ChatMessage>> getAllMessages({
+    int limit = 200,
+    int offset = 0,
+  }) async => messages.values.skip(offset).take(limit).toList();
+
+  @override
+  Stream<List<ChatMessage>> watchAllMessages({int limit = 200}) =>
+      Stream.value(messages.values.take(limit).toList());
 }
 
 class _FakeCentralChannel implements BlePacketChannel {

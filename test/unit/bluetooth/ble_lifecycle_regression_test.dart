@@ -270,6 +270,16 @@ class _InMemoryMessageRepository implements MessageRepository {
   Future<int> pruneExpiredMessages({
     Duration maxAge = const Duration(hours: 24),
   }) async => 0;
+
+  @override
+  Future<List<ChatMessage>> getAllMessages({
+    int limit = 200,
+    int offset = 0,
+  }) async => _messages.values.skip(offset).take(limit).toList();
+
+  @override
+  Stream<List<ChatMessage>> watchAllMessages({int limit = 200}) =>
+      Stream.value(_messages.values.take(limit).toList());
 }
 
 OfflinkPacket _packet({

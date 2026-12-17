@@ -107,6 +107,14 @@ class _DummyRepo implements MessageRepository {
   ) => const Stream.empty();
   @override
   Future<void> deleteMessagesForConversation(String conversationId) async {}
+  @override
+  Future<List<ChatMessage>> getAllMessages({
+    int limit = 200,
+    int offset = 0,
+  }) async => [];
+  @override
+  Stream<List<ChatMessage>> watchAllMessages({int limit = 200}) =>
+      const Stream.empty();
 }
 
 class _DummyMessageService implements DirectMessageService {

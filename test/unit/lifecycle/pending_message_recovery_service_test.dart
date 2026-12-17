@@ -59,6 +59,16 @@ class _MockMessageRepo implements MessageRepository {
   Future<void> deleteMessagesForConversation(String conversationId) async {
     pending.clear();
   }
+
+  @override
+  Future<List<ChatMessage>> getAllMessages({
+    int limit = 200,
+    int offset = 0,
+  }) async => List.from(pending);
+
+  @override
+  Stream<List<ChatMessage>> watchAllMessages({int limit = 200}) =>
+      Stream.value(List.from(pending));
 }
 
 class _MockDirectMessageService implements DirectMessageService {
