@@ -108,6 +108,26 @@ class DriftMessageRepository implements MessageRepository {
     );
   }
 
+  @override
+  Future<List<ChatMessage>> getAllMessages({
+    int limit = 200,
+    int offset = 0,
+  }) async {
+    final query = _db.select(_db.messagesTable)
+      ..orderBy([(t) => OrderingTerm.desc(t.timestamp)])
+      ..limit(limit, offset: offset);
+    final rows = await query.get();
+    return rows.map(_mapRowToEntity).toList();
+  }
+
+  @override
+  Stream<List<ChatMessage>> watchAllMessages({int limit = 200}) {
+    final query = _db.select(_db.messagesTable)
+      ..orderBy([(t) => OrderingTerm.desc(t.timestamp)])
+      ..limit(limit);
+    return query.watch().map((rows) => rows.map(_mapRowToEntity).toList());
+  }
+
   ChatMessage _mapRowToEntity(MessagesTableData row) {
     return ChatMessage(
       id: row.id,

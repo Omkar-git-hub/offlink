@@ -35,4 +35,12 @@ abstract class MessageRepository {
   Future<int> pruneExpiredMessages({
     Duration maxAge = const Duration(hours: 24),
   }) => Future.value(0);
+
+  /// Retrieves messages across all conversations ordered newest first.
+  Future<List<ChatMessage>> getAllMessages({int limit = 200, int offset = 0}) =>
+      Future.value(const []);
+
+  /// Streams messages across all conversations ordered newest first.
+  Stream<List<ChatMessage>> watchAllMessages({int limit = 200}) =>
+      Stream.value(const []);
 }

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import 'bluetooth/adaptive_ble_discovery.dart';
@@ -31,11 +33,15 @@ import 'domain/lifecycle/app_lifecycle_manager.dart';
 import 'domain/lifecycle/connection_recovery_coordinator.dart';
 import 'domain/lifecycle/pending_message_recovery_service.dart';
 import 'domain/location/location_service.dart';
+import 'domain/logging/app_log_entry.dart';
+import 'domain/logging/app_log_service.dart';
 import 'domain/mesh/mesh_packet_router.dart';
+import 'domain/messaging/chat_message.dart';
 import 'domain/messaging/conversation_repository.dart';
 import 'domain/messaging/direct_message_service.dart';
 import 'domain/messaging/message_repository.dart';
 import 'domain/messaging/message_service.dart';
+import 'domain/protocol/offlink_message_type.dart';
 import 'domain/queue/store_and_forward_manager.dart';
 import 'domain/security/flood_rate_limiter.dart';
 import 'domain/security/peer_security_repository.dart';
@@ -199,6 +205,9 @@ Future<void> main() async {
   );
   lifecycleCoordinator.initialize();
 
+  final appLogService = AppLogService();
+  await appLogService.initialize();
+
   runApp(
     OfflinkApp(
       identityManager: identityManager,
@@ -219,6 +228,7 @@ Future<void> main() async {
       locationService: locationService,
       securityRepository: securityRepository,
       database: database,
+      appLogService: appLogService,
     ),
   );
 }
@@ -244,6 +254,7 @@ class OfflinkApp extends StatefulWidget {
     this.locationService,
     this.securityRepository,
     this.database,
+    this.appLogService,
   });
 
   final IdentityManager identityManager;
@@ -264,6 +275,7 @@ class OfflinkApp extends StatefulWidget {
   final LocationService? locationService;
   final PeerSecurityRepository? securityRepository;
   final OfflinkDatabase? database;
+  final AppLogService? appLogService;
 
   @override
   State<OfflinkApp> createState() => _OfflinkAppState();
@@ -271,11 +283,191 @@ class OfflinkApp extends StatefulWidget {
 
 class _OfflinkAppState extends State<OfflinkApp> {
   late bool _hasIdentity;
+  final List<StreamSubscription<dynamic>> _logSubscriptions = [];
 
   @override
   void initState() {
     super.initState();
     _hasIdentity = widget.hasIdentity;
+    _attachAppLogObservers();
+  }
+
+  void _attachAppLogObservers() {
+    final logger = widget.appLogService;
+    if (logger == null) return;
+
+    _logSubscriptions.add(
+      widget.packetTransport.peerConnectionEvents.listen((event) {
+        logger.info(
+          AppLogCategory.ble,
+          event.connected ? 'ble_peer_connected' : 'ble_peer_disconnected',
+          event.connected
+              ? 'Peer connected: ${event.peerId}'
+              : 'Peer disconnected: ${event.peerId}',
+          metadata: {'peerId': event.peerId},
+        );
+      }),
+    );
+
+    final recovery = widget.connectionRecovery;
+    if (recovery != null) {
+      _logSubscriptions.add(
+        recovery.recoveryEvents.listen((event) {
+          final isError =
+              event.type == RecoveryEventType.failedAttempt ||
+              event.type == RecoveryEventType.maxAttemptsReached;
+          final level = isError
+              ? AppLogLevel.error
+              : (event.type == RecoveryEventType.paused
+                    ? AppLogLevel.warning
+                    : AppLogLevel.info);
+          logger.log(
+            level: level,
+            category: AppLogCategory.recovery,
+            event: 'recovery_${event.type.name}',
+            message: 'Recovery ${event.type.name} for ${event.peerId}',
+            metadata: {
+              'peerId': event.peerId,
+              'attempt': event.attempt,
+              if (event.delay != null) 'delayMs': event.delay!.inMilliseconds,
+              if (event.error != null) 'error': event.error!,
+            },
+          );
+        }),
+      );
+    }
+
+    final discovery = widget.discovery;
+    if (discovery != null) {
+      _logSubscriptions.add(
+        discovery.discoveryEvents.listen((event) {
+          logger.debug(
+            AppLogCategory.discovery,
+            'peer_${event.type.name}',
+            'Peer ${event.type.name}: ${event.peer.peerId}',
+            metadata: {
+              'peerId': event.peer.peerId,
+              'name': event.peer.displayName,
+            },
+          );
+        }),
+      );
+    }
+
+    final packetStream = widget.meshRouter != null
+        ? widget.meshRouter!.incomingPackets
+        : widget.packetTransport.incomingPackets;
+    _logSubscriptions.add(
+      packetStream.listen((packet) {
+        logger.info(
+          AppLogCategory.messaging,
+          'packet_received',
+          'Packet ${packet.messageType.value} received (${packet.messageId})',
+          metadata: {
+            'messageId': packet.messageId,
+            'senderNodeId': packet.senderNodeId,
+            'recipientNodeId': packet.recipientNodeId,
+            'type': packet.messageType.value,
+            'ttl': packet.ttl,
+          },
+        );
+      }),
+    );
+
+    _logSubscriptions.add(
+      widget.messageService.incomingMessages.listen((msg) {
+        logger.info(
+          AppLogCategory.messaging,
+          'direct_message_received',
+          'Direct message persisted (${msg.id})',
+          metadata: {
+            'messageId': msg.id,
+            'conversationId': msg.conversationId,
+            'senderNodeId': msg.senderNodeId,
+            'status': msg.status.name,
+          },
+        );
+      }),
+    );
+
+    final groupService = widget.groupMessageService;
+    if (groupService != null) {
+      _logSubscriptions.add(
+        groupService.incomingGroupMessages.listen((msg) {
+          logger.info(
+            AppLogCategory.messaging,
+            'group_message_received',
+            'Group message persisted (${msg.id})',
+            metadata: {
+              'messageId': msg.id,
+              'conversationId': msg.conversationId,
+              'senderNodeId': msg.senderNodeId,
+              'status': msg.status.name,
+            },
+          );
+        }),
+      );
+    }
+
+    final messageRepo = widget.messageRepository;
+    if (messageRepo != null) {
+      final knownStatuses = <String, ChatMessageStatus>{};
+      var seeded = false;
+      _logSubscriptions.add(
+        messageRepo.watchAllMessages(limit: 50).listen((messages) {
+          if (!seeded) {
+            for (final msg in messages) {
+              knownStatuses[msg.id] = msg.status;
+            }
+            seeded = true;
+            return;
+          }
+
+          for (final msg in messages) {
+            final prev = knownStatuses[msg.id];
+            if (prev == msg.status) continue;
+            knownStatuses[msg.id] = msg.status;
+
+            if (msg.isOutgoing && prev == null) {
+              logger.info(
+                AppLogCategory.messaging,
+                'outgoing_message_queued',
+                'Outgoing message queued (${msg.id})',
+                metadata: {
+                  'messageId': msg.id,
+                  'conversationId': msg.conversationId,
+                  'recipientNodeId': msg.recipientNodeId,
+                  'status': msg.status.name,
+                },
+              );
+            } else if (msg.status == ChatMessageStatus.failed) {
+              logger.error(
+                AppLogCategory.messaging,
+                'message_delivery_failed',
+                'Message delivery failed (${msg.id})',
+                metadata: {
+                  'messageId': msg.id,
+                  'conversationId': msg.conversationId,
+                  'recipientNodeId': msg.recipientNodeId,
+                },
+              );
+            } else if (msg.isOutgoing &&
+                msg.status == ChatMessageStatus.delivered) {
+              logger.info(
+                AppLogCategory.messaging,
+                'message_delivered',
+                'Outgoing message delivered (${msg.id})',
+                metadata: {
+                  'messageId': msg.id,
+                  'conversationId': msg.conversationId,
+                  'recipientNodeId': msg.recipientNodeId,
+                },
+              );
+            }
+          }
+        }),
+      );
+    }
   }
 
   Future<void> _createIdentity(String username) async {
@@ -292,6 +484,11 @@ class _OfflinkAppState extends State<OfflinkApp> {
 
   @override
   void dispose() {
+    for (final sub in _logSubscriptions) {
+      sub.cancel();
+    }
+    _logSubscriptions.clear();
+    widget.appLogService?.dispose();
     widget.lifecycleCoordinator?.dispose();
     widget.powerCoordinator?.dispose();
     widget.discovery?.dispose();
@@ -336,6 +533,7 @@ class _OfflinkAppState extends State<OfflinkApp> {
               groupRepository: widget.groupRepository,
               locationService: widget.locationService,
               securityRepository: widget.securityRepository,
+              appLogService: widget.appLogService,
             )
           : OnboardingPage(onContinue: _createIdentity),
     );
