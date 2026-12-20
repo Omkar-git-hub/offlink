@@ -93,6 +93,42 @@ class _LocationSharingSheetState extends State<LocationSharingSheet> {
     });
   }
 
+  String _formatLocationError(Object error) {
+    if (error is LocationException) {
+      return error.message;
+    }
+    if (error is TimeoutException) {
+      return 'Timed out waiting for a GPS fix. Move to an area with clearer sky view and try again.';
+    }
+    return error
+        .toString()
+        .replaceFirst('Exception: ', '')
+        .replaceFirst('Bad state: ', '');
+  }
+
+  void _handleLocationError(Object error) {
+    if (!mounted) return;
+    LocationPermissionStatus? updatedStatus = _permissionStatus;
+    if (error is LocationException) {
+      switch (error.reason) {
+        case LocationFailureReason.serviceDisabled:
+          updatedStatus = LocationPermissionStatus.serviceDisabled;
+        case LocationFailureReason.permissionDenied:
+          updatedStatus = LocationPermissionStatus.denied;
+        case LocationFailureReason.permissionDeniedForever:
+          updatedStatus = LocationPermissionStatus.deniedForever;
+        case LocationFailureReason.timeout:
+        case LocationFailureReason.unavailable:
+          break;
+      }
+    }
+    setState(() {
+      _permissionStatus = updatedStatus;
+      _errorMessage = _formatLocationError(error);
+      _isLoading = false;
+    });
+  }
+
   Future<void> _shareSnapshot() async {
     setState(() {
       _isLoading = true;
@@ -111,12 +147,7 @@ class _LocationSharingSheetState extends State<LocationSharingSheet> {
         );
       }
     } catch (e) {
-      if (mounted) {
-        setState(() {
-          _errorMessage = e.toString().replaceFirst('Exception: ', '');
-          _isLoading = false;
-        });
-      }
+      _handleLocationError(e);
     }
   }
 
@@ -143,12 +174,7 @@ class _LocationSharingSheetState extends State<LocationSharingSheet> {
         );
       }
     } catch (e) {
-      if (mounted) {
-        setState(() {
-          _errorMessage = e.toString().replaceFirst('Exception: ', '');
-          _isLoading = false;
-        });
-      }
+      _handleLocationError(e);
     }
   }
 

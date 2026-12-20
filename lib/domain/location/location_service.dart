@@ -29,6 +29,7 @@ class LocationService {
     ConversationRepository? conversationRepository,
     GroupRepository? groupRepository,
     Duration updateInterval = const Duration(seconds: 30),
+    Duration acquisitionTimeout = const Duration(seconds: 35),
   }) : _locationProvider = locationProvider,
        _packetTransport = packetTransport,
        _identityManager = identityManager,
@@ -36,7 +37,8 @@ class LocationService {
        _messageRepository = messageRepository,
        _conversationRepository = conversationRepository,
        _groupRepository = groupRepository,
-       _updateInterval = updateInterval {
+       _updateInterval = updateInterval,
+       _acquisitionTimeout = acquisitionTimeout {
     _subscription = _packetTransport.incomingPackets.listen(
       _handleIncomingPacket,
     );
@@ -50,6 +52,7 @@ class LocationService {
   final ConversationRepository? _conversationRepository;
   final GroupRepository? _groupRepository;
   final Duration _updateInterval;
+  final Duration _acquisitionTimeout;
 
   final StreamController<LocationPayload> _incomingLocationsController =
       StreamController<LocationPayload>.broadcast();
@@ -72,6 +75,7 @@ class LocationService {
   final Map<String, Map<String, ChatMessageStatus>> _deliveryStatuses = {};
 
   bool _isBackgrounded = false;
+  bool _isPollingLocation = false;
 
   /// Stream of validated incoming location payloads.
   Stream<LocationPayload> get incomingLocations =>
@@ -123,13 +127,26 @@ class LocationService {
     _isBackgrounded = isBackgrounded;
   }
 
+  Future<PositionData> _acquirePosition() async {
+    try {
+      return await _locationProvider.getCurrentPosition().timeout(
+        _acquisitionTimeout,
+      );
+    } on TimeoutException {
+      throw const LocationException(
+        LocationFailureReason.timeout,
+        'Timed out waiting for a GPS fix. Move to an area with clearer sky view and try again.',
+      );
+    }
+  }
+
   /// Shares a one-time location snapshot with [targetId] (peerNodeId or groupId).
   Future<ChatMessage> sendOneTimeLocation({
     required String targetId,
     required bool isGroup,
     String? peerId,
   }) async {
-    final position = await _locationProvider.getCurrentPosition();
+    final position = await _acquirePosition();
     final localNodeId =
         _identityManager.currentIdentity?.nodeId ?? 'local-node';
     final username = _identityManager.currentIdentity?.username ?? 'Me';
@@ -206,7 +223,7 @@ class LocationService {
     required Duration duration,
     String? peerId,
   }) async {
-    final position = await _locationProvider.getCurrentPosition();
+    final position = await _acquirePosition();
     final now = DateTime.now().toUtc();
     final sessionId = 'live-${now.microsecondsSinceEpoch}';
     final expiresAt = now.add(duration);
@@ -414,12 +431,16 @@ class LocationService {
         }
 
         final lastSent = session.lastSentAt ?? session.startedAt;
-        if (now.difference(lastSent) >= _updateInterval) {
+        if (now.difference(lastSent) >= _updateInterval &&
+            !_isPollingLocation) {
+          _isPollingLocation = true;
           try {
-            final position = await _locationProvider.getCurrentPosition();
+            final position = await _acquirePosition();
             await _sendLiveUpdateForSession(session, position, now);
           } catch (_) {
             // Best-effort GPS capture
+          } finally {
+            _isPollingLocation = false;
           }
         }
       }

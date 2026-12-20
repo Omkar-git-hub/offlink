@@ -16,6 +16,7 @@ class _FakeLocationProvider implements LocationProvider {
 
   bool serviceEnabled = true;
   LocationPermissionStatus status = LocationPermissionStatus.granted;
+  Object? nextPositionError;
 
   @override
   Future<bool> isLocationServiceEnabled() async => serviceEnabled;
@@ -28,13 +29,17 @@ class _FakeLocationProvider implements LocationProvider {
   Future<LocationPermissionStatus> requestPermission() async => status;
 
   @override
-  Future<PositionData> getCurrentPosition({bool highAccuracy = false}) async =>
-      PositionData(
-        latitude: 37.7749,
-        longitude: -122.4194,
-        accuracy: 10.0,
-        timestamp: DateTime.now().toUtc(),
-      );
+  Future<PositionData> getCurrentPosition({bool highAccuracy = false}) async {
+    if (nextPositionError != null) {
+      throw nextPositionError!;
+    }
+    return PositionData(
+      latitude: 37.7749,
+      longitude: -122.4194,
+      accuracy: 10.0,
+      timestamp: DateTime.now().toUtc(),
+    );
+  }
 }
 
 class _FakeTransport implements PacketTransport {
@@ -260,6 +265,60 @@ void main() {
         expect(find.text('Stop Live Sharing'), findsOneWidget);
 
         await locationService.stopLiveLocation('node-alice');
+      },
+    );
+
+    testWidgets(
+      'displays user-friendly timeout error without closing sheet on GPS timeout',
+      (tester) async {
+        locationProvider.status = LocationPermissionStatus.granted;
+        locationProvider.nextPositionError = TimeoutException(
+          'GPS lock failed',
+        );
+
+        await tester.pumpWidget(
+          buildTestWidget(
+            targetId: 'node-alice',
+            targetName: 'Alice',
+            isGroup: false,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('Send'));
+        await tester.pumpAndSettle();
+
+        expect(
+          find.textContaining('Timed out waiting for a GPS fix'),
+          findsOneWidget,
+        );
+        expect(find.text('Share Current Location'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'switches to Location Services Disabled warning when GPS is turned off before send',
+      (tester) async {
+        locationProvider.status = LocationPermissionStatus.granted;
+        locationProvider.nextPositionError = const LocationException(
+          LocationFailureReason.serviceDisabled,
+          'Location services are disabled on this device. Please turn on GPS.',
+        );
+
+        await tester.pumpWidget(
+          buildTestWidget(
+            targetId: 'node-alice',
+            targetName: 'Alice',
+            isGroup: false,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('Send'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Location Services Disabled'), findsOneWidget);
+        expect(find.textContaining('Please turn on GPS'), findsOneWidget);
       },
     );
   });
