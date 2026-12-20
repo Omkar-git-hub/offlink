@@ -577,5 +577,82 @@ void main() {
         secureLocationService.dispose();
       },
     );
+
+    test(
+      'delayed GPS within acquisitionTimeout succeeds and transmits',
+      () async {
+        final slowProvider = _DelayedFakeLocationProvider(
+          delay: const Duration(milliseconds: 40),
+          position: locationProvider.currentPosition,
+        );
+        final service = LocationService(
+          locationProvider: slowProvider,
+          packetTransport: transport,
+          identityManager: identityManager,
+          messageRepository: messageRepository,
+          conversationRepository: conversationRepository,
+          acquisitionTimeout: const Duration(milliseconds: 200),
+        );
+
+        final msg = await service.sendOneTimeLocation(
+          targetId: 'node-bob',
+          isGroup: false,
+        );
+        expect(msg.id, startsWith('loc-snap-'));
+        expect(transport.sentPackets, hasLength(1));
+
+        service.dispose();
+      },
+    );
+
+    test(
+      'GPS timeout aborts before persisting or transmitting any location message',
+      () async {
+        final hangingProvider = _DelayedFakeLocationProvider(
+          delay: const Duration(milliseconds: 200),
+          position: locationProvider.currentPosition,
+        );
+        final service = LocationService(
+          locationProvider: hangingProvider,
+          packetTransport: transport,
+          identityManager: identityManager,
+          messageRepository: messageRepository,
+          conversationRepository: conversationRepository,
+          acquisitionTimeout: const Duration(milliseconds: 30),
+        );
+
+        await expectLater(
+          service.sendOneTimeLocation(targetId: 'node-bob', isGroup: false),
+          throwsA(
+            isA<LocationException>().having(
+              (e) => e.reason,
+              'reason',
+              LocationFailureReason.timeout,
+            ),
+          ),
+        );
+
+        expect(transport.sentPackets, isEmpty);
+        expect(
+          await messageRepository.getMessagesForConversation('node-bob'),
+          isEmpty,
+        );
+
+        service.dispose();
+      },
+    );
   });
+}
+
+class _DelayedFakeLocationProvider extends FakeLocationProvider {
+  _DelayedFakeLocationProvider({required this.delay, required this.position});
+
+  final Duration delay;
+  final PositionData position;
+
+  @override
+  Future<PositionData> getCurrentPosition({bool highAccuracy = false}) async {
+    await Future<void>.delayed(delay);
+    return position;
+  }
 }

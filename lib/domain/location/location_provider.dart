@@ -15,6 +15,26 @@ enum LocationPermissionStatus {
   serviceDisabled,
 }
 
+/// Categorized failure reasons during device location acquisition.
+enum LocationFailureReason {
+  serviceDisabled,
+  permissionDenied,
+  permissionDeniedForever,
+  timeout,
+  unavailable,
+}
+
+/// Structured exception thrown when device location cannot be acquired.
+class LocationException implements Exception {
+  const LocationException(this.reason, this.message);
+
+  final LocationFailureReason reason;
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
 /// Abstract contract for device location queries.
 ///
 /// Implementations adapt platform location APIs (e.g., Geolocator) or
