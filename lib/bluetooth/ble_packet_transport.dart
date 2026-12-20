@@ -159,6 +159,9 @@ class BlePacketTransport implements PacketTransport {
 
   final StreamController<OfflinkPacket> _incomingPackets =
       StreamController<OfflinkPacket>.broadcast();
+  final StreamController<({OfflinkPacket packet, String fromPeerId})>
+  _incomingPacketsWithSource =
+      StreamController<({OfflinkPacket packet, String fromPeerId})>.broadcast();
   final StreamController<({String peerId, bool connected})>
   _peerConnectionEvents =
       StreamController<({String peerId, bool connected})>.broadcast();
@@ -184,6 +187,11 @@ class BlePacketTransport implements PacketTransport {
 
   @override
   Stream<OfflinkPacket> get incomingPackets => _incomingPackets.stream;
+
+  /// Broadcast stream of incoming packets paired with the transport-layer
+  /// [fromPeerId] (BLE MAC for central links, or sender/peripheral ID).
+  Stream<({OfflinkPacket packet, String fromPeerId})>
+  get incomingPacketsWithSource => _incomingPacketsWithSource.stream;
 
   /// Broadcast stream of authoritative peer readiness (`connected: true`) and
   /// disconnect/unsubscription (`connected: false`) events.
@@ -237,6 +245,14 @@ class BlePacketTransport implements PacketTransport {
 
         if (!_incomingPackets.isClosed) {
           _incomingPackets.add(packet);
+        }
+        if (!_incomingPacketsWithSource.isClosed) {
+          _incomingPacketsWithSource.add((
+            packet: packet,
+            fromPeerId: packet.senderNodeId.isNotEmpty
+                ? packet.senderNodeId
+                : _peripheralSourceKey,
+          ));
         }
       } catch (_) {
         // Ignore malformed peripheral BLE packets safely.
@@ -336,6 +352,9 @@ class BlePacketTransport implements PacketTransport {
 
         if (!_incomingPackets.isClosed) {
           _incomingPackets.add(packet);
+        }
+        if (!_incomingPacketsWithSource.isClosed) {
+          _incomingPacketsWithSource.add((packet: packet, fromPeerId: peerId));
         }
       } catch (_) {
         // Ignore malformed BLE packets safely.
@@ -513,6 +532,9 @@ class BlePacketTransport implements PacketTransport {
 
     if (!_incomingPackets.isClosed) {
       await _incomingPackets.close();
+    }
+    if (!_incomingPacketsWithSource.isClosed) {
+      await _incomingPacketsWithSource.close();
     }
     if (!_peerConnectionEvents.isClosed) {
       await _peerConnectionEvents.close();

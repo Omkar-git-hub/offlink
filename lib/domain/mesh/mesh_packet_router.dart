@@ -25,15 +25,24 @@ class MeshPacketRouter implements PacketTransport {
     this.isPeerBlocked,
     this.floodRateLimiter,
     this.peerAddressBook,
+    Stream<({OfflinkPacket packet, String fromPeerId})>?
+    incomingPacketsWithSource,
   }) : _transport = transport,
        _getLocalNodeId = getLocalNodeId,
        _seenCache = seenCache ?? SeenMessageCache(),
        _routingTable = routingTable ?? RoutingTable(),
        _getConnectedPeerIds = getConnectedPeerIds {
     this.storeAndForwardManager = storeAndForwardManager;
-    _transportSubscription = _transport.incomingPackets.listen(
-      _handleIncomingPacket,
-    );
+    if (incomingPacketsWithSource != null) {
+      _sourceTransportSubscription = incomingPacketsWithSource.listen(
+        (event) =>
+            _processIncomingPacket(event.packet, fromPeerId: event.fromPeerId),
+      );
+    } else {
+      _transportSubscription = _transport.incomingPackets.listen(
+        _handleIncomingPacket,
+      );
+    }
   }
 
   final PacketTransport _transport;
@@ -55,6 +64,8 @@ class MeshPacketRouter implements PacketTransport {
       StreamController<OfflinkPacket>.broadcast();
 
   StreamSubscription<OfflinkPacket>? _transportSubscription;
+  StreamSubscription<({OfflinkPacket packet, String fromPeerId})>?
+  _sourceTransportSubscription;
 
   @override
   Stream<OfflinkPacket> get incomingPackets => _inboundPackets.stream;
@@ -128,8 +139,16 @@ class MeshPacketRouter implements PacketTransport {
 
     final localNodeId = _getLocalNodeId();
 
-    // Register sender in peer address book if fromPeerId is available.
-    if (fromPeerId != null &&
+    // Register direct 1-hop sender in peer address book if fromPeerId is available.
+    // Do not overwrite the relay's mapping when receiving a multi-hop forwarded packet.
+    final isDirectHopPacket =
+        packet.ttl >= defaultTtl ||
+        fromPeerId == packet.senderNodeId ||
+        (packet.ttl == 1 &&
+            (packet.messageType == OfflinkMessageType.connectionRequest ||
+                packet.messageType == OfflinkMessageType.connectionResponse));
+    if (isDirectHopPacket &&
+        fromPeerId != null &&
         peerAddressBook != null &&
         packet.senderNodeId.isNotEmpty) {
       peerAddressBook!.registerPeer(
@@ -286,8 +305,17 @@ class MeshPacketRouter implements PacketTransport {
     }
 
     var sentToAny = false;
+    final excludeNodeId = excludePeerId != null
+        ? peerAddressBook?.getNodeId(excludePeerId)
+        : null;
+    final excludeTransportPeerId = excludePeerId != null
+        ? peerAddressBook?.getPeerId(excludePeerId)
+        : null;
     for (final peerId in neighbors) {
-      if (peerId == excludePeerId || peerId == packet.senderNodeId) {
+      if (peerId == excludePeerId ||
+          peerId == excludeNodeId ||
+          peerId == excludeTransportPeerId ||
+          peerId == packet.senderNodeId) {
         continue;
       }
       if (isPeerBlocked != null && await isPeerBlocked!(peerId)) {
@@ -352,6 +380,8 @@ class MeshPacketRouter implements PacketTransport {
   void dispose() {
     _transportSubscription?.cancel();
     _transportSubscription = null;
+    _sourceTransportSubscription?.cancel();
+    _sourceTransportSubscription = null;
     _inboundPackets.close();
     _forwardedPackets.close();
     _droppedPackets.close();

@@ -3,6 +3,7 @@
 import 'dart:async';
 import 'dart:math';
 
+import '../identity/peer_address_book.dart';
 import '../mesh/routing_table.dart';
 import '../protocol/offlink_packet.dart';
 import '../protocol/packet_transport.dart';
@@ -19,6 +20,7 @@ class StoreAndForwardManager {
     required RoutingTable routingTable,
     required String Function() getLocalNodeId,
     required List<String> Function() getConnectedPeerIds,
+    this.peerAddressBook,
     this.checkInterval = const Duration(seconds: 15),
     this.maxPacketAge = const Duration(hours: 24),
     this.maxRetries = 5,
@@ -38,6 +40,7 @@ class StoreAndForwardManager {
   final RoutingTable _routingTable;
   final String Function() _getLocalNodeId;
   final List<String> Function() _getConnectedPeerIds;
+  final PeerAddressBook? peerAddressBook;
 
   final Duration checkInterval;
   final Duration maxPacketAge;
@@ -172,25 +175,51 @@ class StoreAndForwardManager {
           continue;
         }
 
-        // Determine destination next hop
+        // Determine destination next hop (resolving BLE peerId <-> nodeId if available)
         String? nextHop;
+        final recipientTransportId =
+            peerAddressBook?.resolveDestinationPeerId(queued.recipientNodeId) ??
+            queued.recipientNodeId;
         if (targetPeerId != null) {
-          if (queued.recipientNodeId == targetPeerId) {
-            nextHop = targetPeerId;
-          } else {
-            final route = _routingTable.getRoute(queued.recipientNodeId);
-            if (route != null && route.nextHopPeerId == targetPeerId) {
-              nextHop = targetPeerId;
-            }
-          }
-        } else {
-          if (activeNeighbors.contains(queued.recipientNodeId)) {
-            nextHop = queued.recipientNodeId;
+          final targetNodeId =
+              peerAddressBook?.getNodeId(targetPeerId) ?? targetPeerId;
+          final targetTransportId =
+              peerAddressBook?.resolveDestinationPeerId(targetPeerId) ??
+              targetPeerId;
+          if (queued.recipientNodeId == targetPeerId ||
+              queued.recipientNodeId == targetNodeId) {
+            nextHop = activeNeighbors.contains(targetTransportId)
+                ? targetTransportId
+                : targetPeerId;
           } else {
             final route = _routingTable.getRoute(queued.recipientNodeId);
             if (route != null &&
-                activeNeighbors.contains(route.nextHopPeerId)) {
-              nextHop = route.nextHopPeerId;
+                (route.nextHopPeerId == targetPeerId ||
+                    route.nextHopPeerId == targetNodeId ||
+                    route.nextHopPeerId == targetTransportId)) {
+              nextHop = activeNeighbors.contains(targetTransportId)
+                  ? targetTransportId
+                  : targetPeerId;
+            }
+          }
+        } else {
+          if (activeNeighbors.contains(recipientTransportId)) {
+            nextHop = recipientTransportId;
+          } else if (activeNeighbors.contains(queued.recipientNodeId)) {
+            nextHop = queued.recipientNodeId;
+          } else {
+            final route = _routingTable.getRoute(queued.recipientNodeId);
+            if (route != null) {
+              final routeTransportId =
+                  peerAddressBook?.resolveDestinationPeerId(
+                    route.nextHopPeerId,
+                  ) ??
+                  route.nextHopPeerId;
+              if (activeNeighbors.contains(routeTransportId)) {
+                nextHop = routeTransportId;
+              } else if (activeNeighbors.contains(route.nextHopPeerId)) {
+                nextHop = route.nextHopPeerId;
+              }
             }
           }
         }
