@@ -1,4 +1,5 @@
 import 'ble_models.dart';
+import 'ble_peer_reconciler.dart';
 
 class BlePeerTracker {
   final Map<String, BlePeer> _peers = {};
@@ -6,7 +7,28 @@ class BlePeerTracker {
   bool add(BlePeer peer) {
     final isNewPeer = !_peers.containsKey(peer.peerId);
 
-    _peers[peer.peerId] = peer;
+    final staleIds = _peers.entries
+        .where(
+          (entry) =>
+              entry.key != peer.peerId &&
+              BlePeerReconciler.isSameDevice(entry.value, peer),
+        )
+        .map((entry) => entry.key)
+        .toList();
+
+    var merged = peer;
+    for (final staleId in staleIds) {
+      final previous = _peers.remove(staleId);
+      if (previous != null) {
+        merged = BlePeerReconciler.merge(
+          previous,
+          merged,
+          preferIncomingPeerId: true,
+        );
+      }
+    }
+
+    _peers[peer.peerId] = merged;
 
     return isNewPeer;
   }
