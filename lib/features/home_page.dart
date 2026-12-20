@@ -6,6 +6,7 @@ import '../bluetooth/adaptive_ble_discovery.dart';
 import '../bluetooth/ble_discovery_event.dart';
 import '../bluetooth/ble_models.dart';
 import '../bluetooth/ble_packet_transport.dart';
+import '../bluetooth/ble_peer_reconciler.dart';
 import '../bluetooth/discovery.dart';
 import '../bluetooth/phone_ble_connection.dart';
 import '../bluetooth/phone_ble_discovery.dart';
@@ -282,12 +283,55 @@ class _HomePageState extends State<HomePage> {
         if (_connectedPeerIds.remove(id)) {
           changed = true;
         }
+        if (_connectingPeerIds.remove(id)) {
+          changed = true;
+        }
+        if (_reconnectingPeerIds.remove(id)) {
+          changed = true;
+        }
+      }
+      final beforeCount = _nearbyPeers.length;
+      _nearbyPeers.removeWhere(
+        (p) =>
+            matchingIds.contains(p.peerId) &&
+            p.nodeId != null &&
+            p.peerId == p.nodeId,
+      );
+      if (_nearbyPeers.length != beforeCount) {
+        changed = true;
       }
     }
 
     if (changed) {
       setState(() {});
     }
+  }
+
+  String? _resolvePeerNodeId(String peerId) {
+    final service = widget.messageService;
+    if (service is DirectMessageService) {
+      return service.peerAddressBook?.getNodeId(peerId);
+    }
+    return null;
+  }
+
+  bool _isPeerSessionActive(String peerId) {
+    return _connectedPeerIds.contains(peerId) ||
+        _connectingPeerIds.contains(peerId) ||
+        _reconnectingPeerIds.contains(peerId) ||
+        widget.packetTransport.hasChannel(peerId);
+  }
+
+  Set<String> _allIdentifiersForPeer(BlePeer peer) {
+    final ids = <String>{peer.peerId};
+    if (peer.nodeId != null && peer.nodeId!.isNotEmpty) {
+      ids.add(peer.nodeId!);
+    }
+    final mappedNodeId = _resolvePeerNodeId(peer.peerId);
+    if (mappedNodeId != null && mappedNodeId.isNotEmpty) {
+      ids.add(mappedNodeId);
+    }
+    return ids;
   }
 
   void _handleRecoveryEvent(RecoveryEvent event) {
@@ -332,31 +376,28 @@ class _HomePageState extends State<HomePage> {
 
     setState(() {
       if (event.type == BleDiscoveryEventType.discovered) {
-        final existingIndex = _nearbyPeers.indexWhere(
-          (peer) => peer.peerId == event.peer.peerId,
+        final hadExisting = _nearbyPeers.any(
+          (peer) => BlePeerReconciler.isSameDevice(
+            peer,
+            event.peer,
+            resolveNodeId: _resolvePeerNodeId,
+          ),
         );
-
-        if (existingIndex == -1) {
-          _nearbyPeers.add(event.peer);
+        BlePeerReconciler.upsert(
+          _nearbyPeers,
+          event.peer,
+          isPeerActive: _isPeerSessionActive,
+          resolveNodeId: _resolvePeerNodeId,
+        );
+        if (!hadExisting) {
           _resolveCachedPeerName(event.peer);
-        } else {
-          final existing = _nearbyPeers[existingIndex];
-          _nearbyPeers[existingIndex] = existing.copyWith(
-            displayName:
-                event.peer.username != null && event.peer.username!.isNotEmpty
-                ? event.peer.displayName
-                : existing.displayName,
-            deviceModel: event.peer.deviceModel ?? existing.deviceModel,
-            username: event.peer.username ?? existing.username,
-            signalStrength:
-                event.peer.signalStrength ?? existing.signalStrength,
-          );
         }
       } else if (event.type == BleDiscoveryEventType.lost) {
         if (!widget.packetTransport.hasChannel(event.peer.peerId)) {
           _nearbyPeers.removeWhere((peer) => peer.peerId == event.peer.peerId);
           _connectingPeerIds.remove(event.peer.peerId);
           _connectedPeerIds.remove(event.peer.peerId);
+          _reconnectingPeerIds.remove(event.peer.peerId);
         }
       }
     });
@@ -457,27 +498,19 @@ class _HomePageState extends State<HomePage> {
 
                 setState(() {
                   _connectedPeerIds.add(fromPeerId);
-                  final idx = _nearbyPeers.indexWhere(
-                    (p) =>
-                        p.peerId == fromPeerId ||
-                        p.nodeId == request.senderNodeId,
-                  );
-                  if (idx != -1) {
-                    _nearbyPeers[idx] = _nearbyPeers[idx].copyWith(
+                  _connectingPeerIds.remove(fromPeerId);
+                  _reconnectingPeerIds.remove(fromPeerId);
+                  BlePeerReconciler.upsert(
+                    _nearbyPeers,
+                    BlePeer(
+                      peerId: fromPeerId,
                       displayName: request.senderUsername,
                       username: request.senderUsername,
                       nodeId: request.senderNodeId,
-                    );
-                  } else {
-                    _nearbyPeers.add(
-                      BlePeer(
-                        peerId: fromPeerId,
-                        displayName: request.senderUsername,
-                        username: request.senderUsername,
-                        nodeId: request.senderNodeId,
-                      ),
-                    );
-                  }
+                    ),
+                    isPeerActive: _isPeerSessionActive,
+                    resolveNodeId: _resolvePeerNodeId,
+                  );
                 });
 
                 ScaffoldMessenger.of(context).showSnackBar(
@@ -546,15 +579,18 @@ class _HomePageState extends State<HomePage> {
 
         setState(() {
           _connectingPeerIds.remove(peer.peerId);
+          _reconnectingPeerIds.remove(peer.peerId);
           _connectedPeerIds.add(peer.peerId);
-          final idx = _nearbyPeers.indexWhere((p) => p.peerId == peer.peerId);
-          if (idx != -1) {
-            _nearbyPeers[idx] = _nearbyPeers[idx].copyWith(
+          BlePeerReconciler.upsert(
+            _nearbyPeers,
+            peer.copyWith(
               displayName: response.responderUsername,
               username: response.responderUsername,
               nodeId: response.responderNodeId,
-            );
-          }
+            ),
+            isPeerActive: _isPeerSessionActive,
+            resolveNodeId: _resolvePeerNodeId,
+          );
         });
 
         ScaffoldMessenger.of(context).showSnackBar(
@@ -622,9 +658,12 @@ class _HomePageState extends State<HomePage> {
     try {
       debugPrint('[Offlink BLE] Disconnecting from peer: ${peer.peerId}');
 
-      widget.connectionRecovery?.untrackPeer(peer.peerId);
-      widget.meshRouter?.removePeer(peer.peerId);
-      await widget.packetTransport.removePeer(peer.peerId);
+      final peerIdentifiers = _allIdentifiersForPeer(peer);
+      for (final id in peerIdentifiers) {
+        widget.connectionRecovery?.untrackPeer(id);
+        widget.meshRouter?.removePeer(id);
+        await widget.packetTransport.removePeer(id);
+      }
 
       await widget.bleConnection.disconnect(peer.peerId);
 
@@ -633,7 +672,12 @@ class _HomePageState extends State<HomePage> {
       }
 
       setState(() {
-        _connectedPeerIds.remove(peer.peerId);
+        _connectedPeerIds.removeAll(peerIdentifiers);
+        _connectingPeerIds.removeAll(peerIdentifiers);
+        _reconnectingPeerIds.removeAll(peerIdentifiers);
+        if (peer.nodeId != null && peer.peerId == peer.nodeId) {
+          _nearbyPeers.removeWhere((p) => p.peerId == peer.peerId);
+        }
       });
 
       debugPrint('[Offlink BLE] Disconnected from peer: ${peer.peerId}');
