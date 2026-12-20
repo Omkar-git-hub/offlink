@@ -100,6 +100,7 @@ Future<void> main() async {
     isPeerBlocked: securityRepository.isPeerBlocked,
     floodRateLimiter: floodRateLimiter,
     peerAddressBook: peerAddressBook,
+    incomingPacketsWithSource: packetTransport.incomingPacketsWithSource,
   );
 
   final storeAndForwardManager = StoreAndForwardManager(
@@ -109,6 +110,7 @@ Future<void> main() async {
     getLocalNodeId: () =>
         identityManager.currentIdentity?.nodeId ?? 'local-node',
     getConnectedPeerIds: () => packetTransport.connectedPeerIds,
+    peerAddressBook: peerAddressBook,
   );
   meshPacketRouter.storeAndForwardManager = storeAndForwardManager;
 
@@ -234,6 +236,7 @@ Future<void> main() async {
       database: database,
       appLogService: appLogService,
       themeController: themeController,
+      peerAddressBook: peerAddressBook,
     ),
   );
 }
@@ -261,6 +264,7 @@ class OfflinkApp extends StatefulWidget {
     this.database,
     this.appLogService,
     this.themeController,
+    this.peerAddressBook,
   });
 
   final IdentityManager identityManager;
@@ -283,6 +287,7 @@ class OfflinkApp extends StatefulWidget {
   final OfflinkDatabase? database;
   final AppLogService? appLogService;
   final AppThemeController? themeController;
+  final PeerAddressBook? peerAddressBook;
 
   @override
   State<OfflinkApp> createState() => _OfflinkAppState();
@@ -487,7 +492,10 @@ class _OfflinkAppState extends State<OfflinkApp> {
   }
 
   Future<void> _createIdentity(String username) async {
-    await widget.identityManager.createIdentity(username: username);
+    final identity = await widget.identityManager.createIdentity(
+      username: username,
+    );
+    widget.peerAddressBook?.setLocalIdentity(localNodeId: identity.nodeId);
 
     if (!mounted) {
       return;
